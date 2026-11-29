@@ -190,6 +190,8 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
 #define CLUSTER_PROTOCOL_VERSION  1
 #define CLUSTER_GET_SERVERS       1
 #define CLUSTER_GET_BACKUPS       2
+#define CLUSTER_GET_MANIFEST      3
+#define CLUSTER_DATA              3
 #define CLUSTER_MAX_REQUEST       1024
 #define CLUSTER_MAX_BACKUPS       256
 #define CLUSTER_LABEL_LENGTH      14
@@ -703,12 +705,227 @@ done:
    return result != NULL ? result : strdup(error);
 }
 
+static const char*
+manifest_path(const char* kind)
+{
+   if (strcmp(kind, "hashes") == 0)
+   {
+      return "backup.sha512";
+   }
+   if (strcmp(kind, "files") == 0)
+   {
+      return "data/backup.manifest";
+   }
+   if (strcmp(kind, "postgresql") == 0)
+   {
+      return "data/backup_manifest";
+   }
+   return NULL;
+}
+
 static char*
 get_string(struct json* input, char* key)
 {
    enum value_type type;
    char* result = (char*)pgmoneta_json_get_typed(input, key, &type);
    return type == ValueString && result != NULL && *result != '\0' ? result : NULL;
+}
+
+static int
+open_entry_parent(int directory, char* relative, char** name)
+{
+   char* component = relative;
+   int parent = dup(directory);
+
+   if (parent < 0)
+   {
+      return -1;
+   }
+
+   for (;;)
+   {
+      char* separator = strchr(component, '/');
+      int child;
+
+      if (separator != NULL)
+      {
+         *separator = '\0';
+      }
+      if (*component == '\0' || strcmp(component, ".") == 0 || strcmp(component, "..") == 0)
+      {
+         break;
+      }
+      if (separator == NULL)
+      {
+         *name = component;
+         return parent;
+      }
+      child = openat(parent, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      close(parent);
+      if (child < 0)
+      {
+         return -1;
+      }
+      parent = child;
+      component = separator + 1;
+   }
+   close(parent);
+   return -1;
+}
+
+static char*
+read_backup_entry(struct main_configuration* config, char* request, char** bytes, size_t* length)
+{
+   const char* error = "{\"Error\":\"Invalid clustering backup entry request\"}";
+   const char* path;
+   struct backup* backup = NULL;
+   struct json* input = NULL;
+   struct json* response = NULL;
+   struct stat details;
+   char* name;
+   char* label;
+   char* kind;
+   char* entry_name = NULL;
+   char relative[MAX_PATH];
+   char* root = NULL;
+   char* data = NULL;
+   char* result = NULL;
+   enum value_type type;
+   int64_t offset;
+   int server = -1;
+   int directory = -1;
+   int backup_dir = -1;
+   int parent = -1;
+   int fd = -1;
+   bool active = false;
+   bool locked = false;
+   size_t count;
+
+   if (pgmoneta_json_parse_string(request, &input) ||
+       input->type != JSONItem || ((struct art*)input->elements)->size != 4)
+   {
+      goto done;
+   }
+   name = get_string(input, "Server");
+   label = get_string(input, "Label");
+   kind = get_string(input, "Kind");
+   offset = (int64_t)pgmoneta_json_get_typed(input, "Offset", &type);
+   if (name == NULL || label == NULL || !valid_label(label) || kind == NULL ||
+       (path = manifest_path(kind)) == NULL || strlen(path) >= sizeof(relative) ||
+       type != ValueInt64 || offset < 0)
+   {
+      goto done;
+   }
+
+   server = find_enabled_server(config, name);
+   if (server < 0)
+   {
+      error = "{\"Error\":\"Unknown or disabled clustering server\"}";
+      goto done;
+   }
+   if (!atomic_compare_exchange_strong(&config->common.servers[server].repository, &active, true))
+   {
+      error = "{\"Error\":\"Clustering repository is busy\"}";
+      goto done;
+   }
+   locked = true;
+   config->common.servers[server].repository_pid = getpid();
+
+   error = "{\"Error\":\"Could not read a local entry for a completed backup\"}";
+   root = pgmoneta_get_server_backup(server);
+   if (root == NULL || (directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ||
+       load_inventory_item(directory, root, label, &backup) || backup == NULL)
+   {
+      goto done;
+   }
+   backup_dir = openat(directory, label, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+   if (backup_dir < 0)
+   {
+      goto done;
+   }
+
+   strcpy(relative, path);
+   parent = open_entry_parent(backup_dir, relative, &entry_name);
+   if (parent < 0 || fstatat(parent, entry_name, &details, AT_SYMLINK_NOFOLLOW) != 0)
+   {
+      goto done;
+   }
+
+   fd = openat(parent, entry_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+   if (fd < 0 || fstat(fd, &details) != 0 || !S_ISREG(details.st_mode) || offset > details.st_size)
+   {
+      goto done;
+   }
+
+   count = (size_t)MIN(details.st_size - offset, CLUSTER_MAX_PAYLOAD);
+   if (count > 0)
+   {
+      size_t position = 0;
+      data = malloc(count);
+      if (data == NULL)
+      {
+         goto done;
+      }
+
+      while (position < count)
+      {
+         ssize_t received = pread(fd, data + position, count - position, (off_t)(offset + position));
+         if (received < 0 && errno == EINTR)
+         {
+            continue;
+         }
+         if (received <= 0)
+         {
+            goto done;
+         }
+         position += (size_t)received;
+      }
+   }
+
+   if (pgmoneta_json_create(&response) ||
+       pgmoneta_json_put(response, "Bytes", (uintptr_t)count, ValueUInt64) ||
+       pgmoneta_json_put(response, "Offset", (uintptr_t)offset, ValueUInt64) ||
+       pgmoneta_json_put(response, "Size", (uintptr_t)details.st_size, ValueUInt64))
+   {
+      goto done;
+   }
+
+   result = pgmoneta_json_to_string(response, FORMAT_JSON_COMPACT, NULL, 0);
+   if (result != NULL)
+   {
+      *bytes = data;
+      *length = count;
+      data = NULL;
+   }
+
+done:
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   if (parent >= 0)
+   {
+      close(parent);
+   }
+   if (backup_dir >= 0)
+   {
+      close(backup_dir);
+   }
+   if (directory >= 0)
+   {
+      close(directory);
+   }
+   if (locked)
+   {
+      config->common.servers[server].repository_pid = 0;
+      atomic_store(&config->common.servers[server].repository, false);
+   }
+   free(backup);
+   free(root);
+   free(data);
+   pgmoneta_json_destroy(response);
+   pgmoneta_json_destroy(input);
+   return result != NULL ? result : strdup(error);
 }
 
 int
@@ -719,6 +936,8 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    char request[CLUSTER_MAX_REQUEST + 1];
    char* response = NULL;
    char* payload = NULL;
+   char* bytes = NULL;
+   size_t length = 0;
    SSL* session = NULL;
    int64_t deadline = monotonic_milliseconds();
    int flags;
@@ -760,7 +979,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    {
       payload = "{\"Error\":\"Unsupported clustering protocol version\"}";
    }
-   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS)
+   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST)
    {
       payload = "{\"Error\":\"Unknown clustering command\"}";
    }
@@ -774,6 +993,12 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
       request[size] = '\0';
       response = backup_inventory(config, request);
       payload = response != NULL ? response : "{\"Error\":\"Could not list clustering backups\"}";
+   }
+   else if (header[6] == CLUSTER_GET_MANIFEST)
+   {
+      request[size] = '\0';
+      response = read_backup_entry(config, request, &bytes, &length);
+      payload = response != NULL ? response : "{\"Error\":\"Could not read clustering backup entry\"}";
    }
    else if (size == 2 && memcmp(request, "{}", 2) == 0)
    {
@@ -790,6 +1015,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    {
       payload = "{\"Error\":\"Clustering response exceeds the size limit\"}";
       size = strlen(payload);
+      length = 0;
    }
    pgmoneta_write_uint16(header + 4, CLUSTER_PROTOCOL_VERSION);
    header[7] = CLUSTER_RESPONSE;
@@ -797,12 +1023,23 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    if (!transfer(session, true, header, sizeof(header), deadline) &&
        !transfer(session, true, payload, size, deadline))
    {
+      if (length > 0)
+      {
+         header[7] = CLUSTER_DATA;
+         pgmoneta_write_uint32(header + 8, (uint32_t)length);
+         if (transfer(session, true, header, sizeof(header), deadline) ||
+             transfer(session, true, bytes, length, deadline))
+         {
+            goto done;
+         }
+      }
       SSL_shutdown(session);
       result = 0;
    }
 
 done:
    free(response);
+   free(bytes);
    SSL_free(session);
    return result;
 }

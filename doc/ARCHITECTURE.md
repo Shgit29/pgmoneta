@@ -128,7 +128,7 @@ rechecks successful discoveries every 30 seconds and backs off after errors.
 The v1 frame begins with four ASCII bytes `PGMC`, a two-byte protocol version, a
 one-byte command, a one-byte message kind, and a four-byte payload size. Integers
 are in network byte order. Message kind 1 carries requests, kind 2 carries
-responses. Requests carry at most
+responses, and kind 3 carries binary data. Requests carry at most
 1,024 bytes. Individual response payloads and data frames carry at most 65,536
 bytes. The JSON error response has an `Error` string. Invalid framing closes the
 connection.
@@ -137,10 +137,16 @@ connection.
 | :------ | :----------- | :------------------ |
 | 1 | Empty object | Node `Id` and `Servers` array of enabled local server names |
 | 2 | `Server` | `Server` and `Backups` array with `Label`, `Parent`, `Type`, `Compression` and `Encryption` |
+| 3 | `Server`, `Label`, `Kind`, `Offset` | `Offset`, total `Size`, and `Bytes` in the following data frame |
 
 The backup inventory includes valid backups with a local `backup.sha512` and without
-an incomplete marker. Scans fail when the repository cannot be read or when
-the inventory exceeds 256 entries.
+an incomplete marker. Scans produce an error on repository access failure and
+when the inventory exceeds 256 entries. The manifest command reads an existing
+`backup.sha512` (`hashes`), `data/backup.manifest` (`files`), or
+`data/backup_manifest` (`postgresql`) in bounded chunks. An offset equal to
+the total size returns zero bytes without a data frame. Repository locks protect
+inventory collection and each chunk read. Workers release the lock before
+writing the response.
 
 ## libev usage
 
