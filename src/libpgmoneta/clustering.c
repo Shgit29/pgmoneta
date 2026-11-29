@@ -191,6 +191,7 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
 #define CLUSTER_GET_SERVERS       1
 #define CLUSTER_GET_BACKUPS       2
 #define CLUSTER_GET_MANIFEST      3
+#define CLUSTER_GET_ENTRY         4
 #define CLUSTER_DATA              3
 #define CLUSTER_MAX_REQUEST       1024
 #define CLUSTER_MAX_BACKUPS       256
@@ -774,7 +775,38 @@ open_entry_parent(int directory, char* relative, char** name)
 }
 
 static char*
-read_backup_entry(struct main_configuration* config, char* request, char** bytes, size_t* length)
+resolve_backup_link(char* root, char* label, const char* path)
+{
+   char* base = pgmoneta_format_and_append(NULL, "%s%s", root, label);
+   char* target = pgmoneta_format_and_append(NULL, "%s%s/%s", root, label, path);
+   char* resolved_base = NULL;
+   char* resolved_target = NULL;
+   char* result = NULL;
+   size_t length;
+
+   if (base == NULL || target == NULL ||
+       (resolved_base = realpath(base, NULL)) == NULL ||
+       (resolved_target = realpath(target, NULL)) == NULL)
+   {
+      goto done;
+   }
+   length = strlen(resolved_base);
+   if (strncmp(resolved_base, resolved_target, length) == 0 &&
+       resolved_target[length] == '/' && resolved_target[length + 1] != '\0')
+   {
+      result = strdup(resolved_target + length + 1);
+   }
+
+done:
+   free(base);
+   free(target);
+   free(resolved_base);
+   free(resolved_target);
+   return result;
+}
+
+static char*
+read_backup_entry(struct main_configuration* config, char* request, bool manifest, char** bytes, size_t* length)
 {
    const char* error = "{\"Error\":\"Invalid clustering backup entry request\"}";
    const char* path;
@@ -788,6 +820,7 @@ read_backup_entry(struct main_configuration* config, char* request, char** bytes
    char* entry_name = NULL;
    char relative[MAX_PATH];
    char* root = NULL;
+   char* link = NULL;
    char* data = NULL;
    char* result = NULL;
    enum value_type type;
@@ -808,10 +841,10 @@ read_backup_entry(struct main_configuration* config, char* request, char** bytes
    }
    name = get_string(input, "Server");
    label = get_string(input, "Label");
-   kind = get_string(input, "Kind");
+   kind = get_string(input, manifest ? "Kind" : "Path");
    offset = (int64_t)pgmoneta_json_get_typed(input, "Offset", &type);
    if (name == NULL || label == NULL || !valid_label(label) || kind == NULL ||
-       (path = manifest_path(kind)) == NULL || strlen(path) >= sizeof(relative) ||
+       (path = manifest ? manifest_path(kind) : kind) == NULL || strlen(path) >= sizeof(relative) ||
        type != ValueInt64 || offset < 0)
    {
       goto done;
@@ -848,6 +881,37 @@ read_backup_entry(struct main_configuration* config, char* request, char** bytes
    parent = open_entry_parent(backup_dir, relative, &entry_name);
    if (parent < 0 || fstatat(parent, entry_name, &details, AT_SYMLINK_NOFOLLOW) != 0)
    {
+      goto done;
+   }
+
+   if (!manifest && !S_ISREG(details.st_mode))
+   {
+      if (offset != 0 || pgmoneta_json_create(&response))
+      {
+         goto done;
+      }
+
+      if (S_ISDIR(details.st_mode))
+      {
+         if (pgmoneta_json_put(response, "Directory", true, ValueBool))
+         {
+            goto done;
+         }
+      }
+      else if (S_ISLNK(details.st_mode))
+      {
+         link = resolve_backup_link(root, label, path);
+         if (link == NULL || pgmoneta_json_put(response, "Link", (uintptr_t)link, ValueString))
+         {
+            goto done;
+         }
+      }
+      else
+      {
+         goto done;
+      }
+
+      result = pgmoneta_json_to_string(response, FORMAT_JSON_COMPACT, NULL, 0);
       goto done;
    }
 
@@ -920,6 +984,7 @@ done:
       config->common.servers[server].repository_pid = 0;
       atomic_store(&config->common.servers[server].repository, false);
    }
+   free(link);
    free(backup);
    free(root);
    free(data);
@@ -979,7 +1044,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    {
       payload = "{\"Error\":\"Unsupported clustering protocol version\"}";
    }
-   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST)
+   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST && header[6] != CLUSTER_GET_ENTRY)
    {
       payload = "{\"Error\":\"Unknown clustering command\"}";
    }
@@ -994,10 +1059,10 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
       response = backup_inventory(config, request);
       payload = response != NULL ? response : "{\"Error\":\"Could not list clustering backups\"}";
    }
-   else if (header[6] == CLUSTER_GET_MANIFEST)
+   else if (header[6] == CLUSTER_GET_MANIFEST || header[6] == CLUSTER_GET_ENTRY)
    {
       request[size] = '\0';
-      response = read_backup_entry(config, request, &bytes, &length);
+      response = read_backup_entry(config, request, header[6] == CLUSTER_GET_MANIFEST, &bytes, &length);
       payload = response != NULL ? response : "{\"Error\":\"Could not read clustering backup entry\"}";
    }
    else if (size == 2 && memcmp(request, "{}", 2) == 0)

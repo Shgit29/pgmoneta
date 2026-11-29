@@ -138,6 +138,7 @@ connection.
 | 1 | Empty object | Node `Id` and `Servers` array of enabled local server names |
 | 2 | `Server` | `Server` and `Backups` array with `Label`, `Parent`, `Type`, `Compression` and `Encryption` |
 | 3 | `Server`, `Label`, `Kind`, `Offset` | `Offset`, total `Size`, and `Bytes` in the following data frame |
+| 4 | `Server`, `Label`, `Path`, `Offset` | File bytes with the same fields as command 3, a `Directory` flag, or a backup-relative `Link` target |
 
 The backup inventory includes valid backups with a local `backup.sha512` and without
 an incomplete marker. Scans produce an error on repository access failure and
@@ -146,7 +147,9 @@ when the inventory exceeds 256 entries. The manifest command reads an existing
 `data/backup_manifest` (`postgresql`) in bounded chunks. An offset equal to
 the total size returns zero bytes without a data frame. Repository locks protect
 inventory collection and each chunk read. Workers release the lock before
-writing the response.
+writing the response. Entry paths are relative to the backup. A link target is
+reported only if it resolves within the same backup. An intermediate symlink is
+rejected as a path component.
 
 ## libev usage
 
