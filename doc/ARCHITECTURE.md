@@ -161,7 +161,8 @@ the live backup directory, verifies their stored SHA-512 hashes, checks that
 the source still serves the same checksum inventory, and renames the stage
 into place under the local repository lock. The stage tracks its source.
 After a restart the receiver removes its abandoned stages and retries.
-Empty directories are recreated from the existing
+The receiver binds the authenticated node and PostgreSQL's CRC-verified system
+identifier to the scope. Empty directories are recreated from the existing
 CSV manifest. Absent source backups remain in the local repository.
 
 Publication waits for required completed WAL when the backup records a WAL

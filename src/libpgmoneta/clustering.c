@@ -27,14 +27,17 @@
  */
 
 /* pgmoneta */
+#include <aes.h>
 #include <art.h>
 #include <backup.h>
 #include <clustering.h>
+#include <compression.h>
 #include <info.h>
 #include <logging.h>
 #include <manifest.h>
 #include <security.h>
 #include <verify.h>
+#include <walfile/pg_control.h>
 #include <json.h>
 #include <pgmoneta.h>
 #include <utils.h>
@@ -44,6 +47,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -52,7 +56,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -2055,6 +2061,149 @@ clear_stages(int server, const char* owner)
 }
 
 static int
+decode_control(const char* stage, char* source, const char* suffix, char* decoded)
+{
+   char encoded[MAX_PATH];
+   char decrypted[MAX_PATH];
+   size_t length = strlen(suffix);
+   bool encrypted = length >= 4 && strcmp(suffix + length - 4, ".aes") == 0;
+   int encoded_length = snprintf(encoded, sizeof(encoded), "%s/.control-input%s", stage, suffix);
+   int decrypted_length = snprintf(decrypted, sizeof(decrypted), "%s/.control-plain%.*s", stage,
+                                   (int)(length - (encrypted ? 4 : 0)), suffix);
+   pid_t pid;
+   pid_t child;
+   int status;
+
+   if (encoded_length < 0 || (size_t)encoded_length >= sizeof(encoded) ||
+       decrypted_length < 0 || (size_t)decrypted_length >= sizeof(decrypted) ||
+       pgmoneta_copy_file(source, encoded, NULL))
+   {
+      return 1;
+   }
+   pid = fork();
+   if (pid < 0)
+   {
+      return 1;
+   }
+   if (pid == 0)
+   {
+      struct rlimit limit = {.rlim_cur = 65536, .rlim_max = 65536};
+      int result = 0;
+      if (setrlimit(RLIMIT_FSIZE, &limit) != 0)
+      {
+         _exit(1);
+      }
+      if (encrypted)
+      {
+         result = pgmoneta_decrypt_file(encoded, length == 4 ? decoded : decrypted, NULL);
+      }
+      if (!result && (!encrypted || length > 4))
+      {
+         result = pgmoneta_decompress_file(encrypted ? decrypted : encoded, decoded, COMPRESSION_NONE, NULL);
+      }
+      _exit(result);
+   }
+   do
+   {
+      child = waitpid(pid, &status, 0);
+   }
+   while (child < 0 && errno == EINTR);
+
+   unlink(encoded);
+   unlink(decrypted);
+   return child != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+}
+
+static int
+backup_postgresql_identity(char* stage, struct backup* backup, uint64_t* identity, uint32_t* segment_size)
+{
+   char* base = pgmoneta_format_and_append(NULL, "%s/data/global/pg_control", stage);
+   char* path = NULL;
+   char* decoded = NULL;
+   int result = 1;
+
+   if (base == NULL)
+   {
+      goto done;
+   }
+   for (size_t i = 0; i < sizeof(wal_suffixes) / sizeof(wal_suffixes[0]); i++)
+   {
+      const char* suffix = wal_suffixes[i];
+      struct stat details;
+      free(path);
+      path = pgmoneta_format_and_append(NULL, "%s%s", base, suffix);
+      if (path == NULL)
+      {
+         goto done;
+      }
+      if (lstat(path, &details) != 0)
+      {
+         continue;
+      }
+      if (!S_ISREG(details.st_mode) || details.st_size <= 0 || details.st_size > 65536)
+      {
+         goto done;
+      }
+      if (*suffix == '\0')
+      {
+         result = pgmoneta_control_file_identity(backup->major_version, path, identity, segment_size);
+      }
+      else
+      {
+         decoded = pgmoneta_format_and_append(NULL, "%s/.control", stage);
+         if (decoded != NULL && !decode_control(stage, path, suffix, decoded))
+         {
+            result = pgmoneta_control_file_identity(backup->major_version, decoded, identity, segment_size);
+         }
+      }
+      break;
+   }
+
+done:
+   if (decoded != NULL)
+   {
+      unlink(decoded);
+   }
+   free(base);
+   free(path);
+   free(decoded);
+   return result;
+}
+
+static int
+check_scope_identity(char* root, const char* peer, uint64_t system_identifier)
+{
+   char* path = pgmoneta_format_and_append(NULL, "%s.cluster-identity", root);
+   char expected[CLUSTERING_NAME_MAX + 32];
+   char recorded[sizeof(expected)];
+   FILE* file = NULL;
+   int status = 1;
+
+   if (path == NULL)
+   {
+      return 1;
+   }
+   snprintf(expected, sizeof(expected), "%s %" PRIu64 "\n", peer, system_identifier);
+
+   if (pgmoneta_fopen_secure(path, "wx", &file) == 0)
+   {
+      status = fputs(expected, file) < 0 || fflush(file) != 0 || fsync(fileno(file)) != 0;
+   }
+   else if (pgmoneta_fopen_secure(path, "r", &file) == 0)
+   {
+      status = fgets(recorded, sizeof(recorded), file) == NULL || strcmp(expected, recorded) != 0 ||
+               fgetc(file) != EOF || ferror(file);
+   }
+
+   if (file != NULL && fclose(file) != 0)
+   {
+      status = 1;
+   }
+   free(path);
+   return status;
+}
+
+static int
 receive_directories(char* stage)
 {
    char* manifest = pgmoneta_format_and_append(NULL, "%s/backup.manifest", stage);
@@ -2128,6 +2277,8 @@ receive_backup(SSL_CTX* context, struct clustering_peer* peer, int server, struc
    bool owned = false;
    bool active = false;
    bool locked = false;
+   uint64_t identity = 0;
+   uint32_t segment_size = 0;
    int status = 1;
 
    if (root == NULL || repository == NULL || pgmoneta_mkdir(repository))
@@ -2181,6 +2332,9 @@ receive_backup(SSL_CTX* context, struct clustering_peer* peer, int server, struc
        fetch_file(context, peer, target->name, remote->label, "backup.sha512", checksums, 512ULL * 1024 * 1024, NULL, NULL, 0) ||
        fetch_manifest_files(context, peer, target->name, remote->label, stage, checksums) ||
        receive_directories(stage) ||
+       (backup->major_version > 0 &&
+        (backup_postgresql_identity(stage, backup, &identity, &segment_size) ||
+         (wal_size > 0 && segment_size != (uint32_t)wal_size))) ||
        receive_wal(context, peer, server, target->name, backup, stage, wal_size) ||
        pgmoneta_create_sha512_file(checksums, &sha512) ||
        fetch_file(context, peer, target->name, remote->label, "backup.sha512", confirmation, 512ULL * 1024 * 1024, sha512, NULL, 0) ||
@@ -2195,7 +2349,8 @@ receive_backup(SSL_CTX* context, struct clustering_peer* peer, int server, struc
    }
    locked = true;
    target->repository_pid = getpid();
-   if ((remote->parent[0] != '\0' && !received_parent(server, remote->parent, peer->identity)) ||
+   if ((identity > 0 && check_scope_identity(root, peer->identity, identity)) ||
+       (remote->parent[0] != '\0' && !received_parent(server, remote->parent, peer->identity)) ||
        lstat(destination, &details) == 0 || errno != ENOENT ||
        rename(stage, destination) != 0)
    {
