@@ -164,7 +164,9 @@ into place under the local repository lock. The stage tracks its source.
 After a restart the receiver removes its abandoned stages and retries.
 The receiver binds the authenticated node and PostgreSQL's CRC-verified system
 identifier to the scope. Empty directories are recreated from the existing
-CSV manifest. Absent source backups remain in the local repository.
+CSV manifest. The receiver reconstructs tablespace links and verifies the
+resulting paths against the stored checksums. Absent source backups remain
+in the local repository.
 
 Backup, deletion, retention, and WAL events can wake reconciliation early.
 Notifications carry no backup operations or data. Periodic inventory comparisons

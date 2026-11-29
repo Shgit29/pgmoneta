@@ -1850,7 +1850,7 @@ compare_backup_labels(const void* first, const void* second)
 
 static int
 fetch_manifest_files(SSL_CTX* context, struct clustering_peer* peer, char* server,
-                     char* label, char* stage, char* checksum_path)
+                     char* label, char* stage, char* checksum_path, bool verify_only)
 {
    FILE* checksums = fopen(checksum_path, "r");
    char line[4096];
@@ -1883,14 +1883,23 @@ fetch_manifest_files(SSL_CTX* context, struct clustering_peer* peer, char* serve
       {
          goto done;
       }
-      separator = strrchr(destination, '/');
-      *separator = '\0';
-      result = pgmoneta_mkdir(destination);
-      *separator = '/';
-      if (!result)
+      if (verify_only)
       {
-         uint64_t limit = strcmp(relative, "backup.manifest") == 0 ? 64ULL * 1024 * 1024 : 4ULL * 1024 * 1024 * 1024 * 1024;
-         result = fetch_file(context, peer, server, label, relative, destination, limit, expected, NULL, 0);
+         char* actual = NULL;
+         result = pgmoneta_create_sha512_file(destination, &actual) || strcasecmp(actual, expected) != 0;
+         free(actual);
+      }
+      else
+      {
+         separator = strrchr(destination, '/');
+         *separator = '\0';
+         result = pgmoneta_mkdir(destination);
+         *separator = '/';
+         if (!result)
+         {
+            uint64_t limit = strcmp(relative, "backup.manifest") == 0 ? 64ULL * 1024 * 1024 : 4ULL * 1024 * 1024 * 1024 * 1024;
+            result = fetch_file(context, peer, server, label, relative, destination, limit, expected, NULL, 0);
+         }
       }
       free(destination);
       if (result)
@@ -2274,6 +2283,96 @@ done:
    return status;
 }
 
+static int
+recreate_tablespace(SSL_CTX* context, struct clustering_peer* peer, char* server, struct backup* backup,
+                    uint64_t index, char* stage)
+{
+   const char* oid = backup->tablespaces_oids[index];
+   const char* name = backup->tablespaces[index];
+   char path[sizeof("data/pg_tblspc/") + 10];
+   char buffer[CLUSTER_MAX_PAYLOAD];
+   char* link_target = NULL;
+   char* target = NULL;
+   char* local_link = NULL;
+   char* relative_link = NULL;
+   size_t data_size = 0;
+   uint64_t limit = 0;
+   struct stat details;
+   int status = 1;
+
+   if (*oid == '\0' || strlen(oid) > 10 || strspn(oid, "0123456789") != strlen(oid) ||
+       !valid_entry_path(name) || strchr(name, '/') != NULL)
+   {
+      return 1;
+   }
+   snprintf(path, sizeof(path), "data/pg_tblspc/%s", oid);
+   if (entry_request(context, peer, server, backup->label, path, 0, buffer, &data_size, &limit,
+                     NULL, NULL, &link_target) ||
+       link_target == NULL || strcmp(link_target, name) != 0)
+   {
+      goto done;
+   }
+
+   target = pgmoneta_format_and_append(NULL, "%s/%s", stage, name);
+   local_link = pgmoneta_format_and_append(NULL, "%s/%s", stage, path);
+   relative_link = pgmoneta_format_and_append(NULL, "../../%s", name);
+   if (target == NULL || local_link == NULL || relative_link == NULL)
+   {
+      goto done;
+   }
+
+   if (lstat(target, &details) != 0)
+   {
+      if (errno != ENOENT || lstat(local_link, &details) != 0 || !S_ISDIR(details.st_mode) ||
+          rename(local_link, target) != 0)
+      {
+         goto done;
+      }
+   }
+   else if (!S_ISDIR(details.st_mode))
+   {
+      goto done;
+   }
+   else if (lstat(local_link, &details) == 0)
+   {
+      if (!S_ISDIR(details.st_mode) || pgmoneta_delete_directory(local_link))
+      {
+         goto done;
+      }
+   }
+   else if (errno != ENOENT)
+   {
+      goto done;
+   }
+
+   status = symlink(relative_link, local_link) != 0;
+
+done:
+   free(link_target);
+   free(target);
+   free(local_link);
+   free(relative_link);
+   return status;
+}
+
+static int
+receive_tablespaces(SSL_CTX* context, struct clustering_peer* peer, char* server, struct backup* backup,
+                    char* stage, char* checksums)
+{
+   if (backup->number_of_tablespaces == 0)
+   {
+      return 0;
+   }
+   for (uint64_t i = 0; i < backup->number_of_tablespaces; i++)
+   {
+      if (recreate_tablespace(context, peer, server, backup, i, stage))
+      {
+         return 1;
+      }
+   }
+   return fetch_manifest_files(context, peer, server, backup->label, stage, checksums, true);
+}
+
 static bool
 received_parent(int server, char* label, const char* owner)
 {
@@ -2355,8 +2454,9 @@ receive_backup(SSL_CTX* context, struct clustering_peer* peer, int server, struc
        strcmp(backup->label, remote->label) != 0 || strcmp(backup->parent_label, remote->parent) != 0 ||
        backup->type != (remote->parent[0] == '\0' ? TYPE_FULL : TYPE_INCREMENTAL) ||
        fetch_file(context, peer, target->name, remote->label, "backup.sha512", checksums, 512ULL * 1024 * 1024, NULL, NULL, 0) ||
-       fetch_manifest_files(context, peer, target->name, remote->label, stage, checksums) ||
+       fetch_manifest_files(context, peer, target->name, remote->label, stage, checksums, false) ||
        receive_directories(stage) ||
+       receive_tablespaces(context, peer, target->name, backup, stage, checksums) ||
        (backup->major_version > 0 &&
         (backup_postgresql_identity(stage, backup, &identity, &segment_size) ||
          (wal_size > 0 && segment_size != (uint32_t)wal_size))) ||
