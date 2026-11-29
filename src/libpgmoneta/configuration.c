@@ -817,6 +817,17 @@ pgmoneta_read_main_configuration(void* shm, char* filename)
                      strcpy(config->cluster_ca_file, value);
                   }
                }
+               else if (pgmoneta_compare_string(key, "cluster_source"))
+               {
+                  if (idx_server <= 0 || strcmp(section, srv.name) || strlen(value) >= sizeof(srv.cluster_source))
+                  {
+                     config->cluster.invalid = true;
+                  }
+                  else
+                  {
+                     strcpy(srv.cluster_source, value);
+                  }
+               }
                else if (pgmoneta_compare_string(key, "cluster_enabled"))
                {
                   if (idx_server <= 0 || strcmp(section, srv.name) || as_bool(value, &srv.cluster_enabled))
@@ -6628,7 +6639,8 @@ copy_server(struct server* dst, struct server* src)
 {
    bool changed = false;
 
-   if (restart_int("cluster_enabled", dst->cluster_enabled, src->cluster_enabled))
+   if (restart_int("cluster_enabled", dst->cluster_enabled, src->cluster_enabled) ||
+       restart_string("cluster_source", dst->cluster_source, src->cluster_source))
    {
       changed = true;
    }

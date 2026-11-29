@@ -369,6 +369,7 @@ struct server
    atomic_bool repository;                                        /**< Repository lock */
    atomic_int repository_pid;                                     /**< The process holding the repository lock */
    atomic_bool wal_repository;                                    /**< WAL repository lock */
+   char cluster_source[CLUSTERING_NAME_MAX + 1];                  /**< Expected peer for a received backup scope */
    bool cluster_enabled;                                          /**< Advertise this local server to cluster peers */
    bool active_backup;                                            /**< Is there an active backup */
    bool active_restore;                                           /**< Is there an active restore */

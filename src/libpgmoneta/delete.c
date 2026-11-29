@@ -87,6 +87,12 @@ pgmoneta_delete(int srv, char* label)
    struct backup* backup = NULL; /* owned by nodes */
    struct main_configuration* config = (struct main_configuration*)shmem;
 
+   if (config->common.servers[srv].cluster_source[0] != '\0')
+   {
+      pgmoneta_log_error("Delete: Received backups are protected from deletion");
+      return 1;
+   }
+
    workflow = pgmoneta_workflow_create(WORKFLOW_TYPE_DELETE_BACKUP, NULL);
 
    if (pgmoneta_art_create(&nodes))
@@ -158,6 +164,13 @@ pgmoneta_delete_wal(int srv)
    char* srv_wal = NULL;
    char* wal_shipping = NULL;
    struct deque* srv_wal_files = NULL;
+
+   struct main_configuration* config = (struct main_configuration*)shmem;
+
+   if (config->common.servers[srv].cluster_source[0] != '\0')
+   {
+      return 0;
+   }
 
    /* Find the oldest backup */
    d = pgmoneta_get_server_backup(srv);

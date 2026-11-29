@@ -32,6 +32,9 @@
 #include <clustering.h>
 #include <info.h>
 #include <logging.h>
+#include <manifest.h>
+#include <security.h>
+#include <verify.h>
 #include <json.h>
 #include <pgmoneta.h>
 #include <utils.h>
@@ -192,6 +195,8 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
 #define CLUSTER_GET_BACKUPS       2
 #define CLUSTER_GET_MANIFEST      3
 #define CLUSTER_GET_ENTRY         4
+#define CLUSTER_GET_WAL           5
+#define CLUSTER_MAX_WAL_SEGMENTS  1024
 #define CLUSTER_DATA              3
 #define CLUSTER_MAX_REQUEST       1024
 #define CLUSTER_MAX_BACKUPS       256
@@ -213,6 +218,13 @@ pgmoneta_clustering_validate(struct main_configuration* config)
    }
    if (cluster->port == 0)
    {
+      for (int i = 0; i < config->common.number_of_servers; i++)
+      {
+         if (config->common.servers[i].cluster_source[0] != '\0')
+         {
+            return 1;
+         }
+      }
       return 0;
    }
 
@@ -243,6 +255,23 @@ pgmoneta_clustering_validate(struct main_configuration* config)
 
    for (int i = 0; i < config->common.number_of_servers; i++)
    {
+      struct server* server = &config->common.servers[i];
+      if (server->cluster_source[0] != '\0')
+      {
+         bool found = false;
+         for (int j = 0; j < cluster->number_of_peers; j++)
+         {
+            if (strcasecmp(server->cluster_source, cluster->peers[j].identity) == 0)
+            {
+               found = true;
+               break;
+            }
+         }
+         if (!server->cluster_enabled || !found)
+         {
+            return 1;
+         }
+      }
       for (int j = 0; j < i; j++)
       {
          if ((config->common.servers[i].cluster_enabled || config->common.servers[j].cluster_enabled) &&
@@ -287,27 +316,32 @@ pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context
    return create_tls_context(config, true, context);
 }
 
-static bool
+static const char*
 authorized_peer(SSL* session, struct clustering_configuration* cluster)
 {
    X509* certificate = SSL_get_peer_certificate(session);
-   int matches = 0;
+   const char* identity = NULL;
 
    if (certificate == NULL || SSL_get_verify_result(session) != X509_V_OK)
    {
       X509_free(certificate);
-      return false;
+      return NULL;
    }
 
    for (int i = 0; i < cluster->number_of_peers; i++)
    {
       if (X509_check_host(certificate, cluster->peers[i].identity, 0, CLUSTER_CERTIFICATE_FLAGS, NULL) == 1)
       {
-         matches++;
+         if (identity != NULL)
+         {
+            identity = NULL;
+            break;
+         }
+         identity = cluster->peers[i].identity;
       }
    }
    X509_free(certificate);
-   return matches == 1;
+   return identity;
 }
 
 static int64_t
@@ -447,7 +481,7 @@ server_inventory(struct main_configuration* config)
    for (int i = 0; i < config->common.number_of_servers; i++)
    {
       struct server* server = &config->common.servers[i];
-      if (server->cluster_enabled && pgmoneta_json_append(servers, (uintptr_t)server->name, ValueString))
+      if (server->cluster_enabled && server->cluster_source[0] == '\0' && pgmoneta_json_append(servers, (uintptr_t)server->name, ValueString))
       {
          goto done;
       }
@@ -478,7 +512,7 @@ find_enabled_server(struct main_configuration* config, char* name)
    for (int i = 0; i < config->common.number_of_servers; i++)
    {
       struct server* server = &config->common.servers[i];
-      if (server->cluster_enabled && strcmp(server->name, name) == 0)
+      if (server->cluster_enabled && server->cluster_source[0] == '\0' && strcmp(server->name, name) == 0)
       {
          return i;
       }
@@ -593,7 +627,7 @@ append_backup(struct json* backups, struct backup* backup)
 static char*
 backup_inventory(struct main_configuration* config, char* request)
 {
-   const char* error = "{\"Error\":\"Invalid clustering request\"}";
+   const char* error = "{\"Error\":\"Invalid clustering request\",\"Code\":1}";
    struct json* input = NULL;
    struct json* response = NULL;
    struct json* items = NULL;
@@ -621,18 +655,18 @@ backup_inventory(struct main_configuration* config, char* request)
    server = find_enabled_server(config, name);
    if (server < 0)
    {
-      error = "{\"Error\":\"Unknown or disabled clustering server\"}";
+      error = "{\"Error\":\"Unknown or disabled clustering server\",\"Code\":4}";
       goto done;
    }
    if (!atomic_compare_exchange_strong(&config->common.servers[server].repository, &active, true))
    {
-      error = "{\"Error\":\"Clustering repository is busy\"}";
+      error = "{\"Error\":\"Clustering repository is busy\",\"Code\":5}";
       goto done;
    }
    locked = true;
    config->common.servers[server].repository_pid = getpid();
 
-   error = "{\"Error\":\"Could not scan clustering repository\"}";
+   error = "{\"Error\":\"Could not scan clustering repository\",\"Code\":6}";
    root = pgmoneta_get_server_backup(server);
    if (root == NULL || (directory = opendir(root)) == NULL || make_inventory(&response, &items))
    {
@@ -668,7 +702,7 @@ backup_inventory(struct main_configuration* config, char* request)
 
       if (count == CLUSTER_MAX_BACKUPS)
       {
-         error = "{\"Error\":\"Clustering inventory exceeds the backup limit\"}";
+         error = "{\"Error\":\"Clustering inventory exceeds the backup limit\",\"Code\":8}";
          free(backup);
          goto done;
       }
@@ -682,6 +716,7 @@ backup_inventory(struct main_configuration* config, char* request)
    }
 
    if (pgmoneta_json_put(response, "Server", (uintptr_t)name, ValueString) ||
+       pgmoneta_json_put(response, "WALSize", (uintptr_t)config->common.servers[server].wal_size, ValueInt32) ||
        pgmoneta_json_put(response, "Backups", (uintptr_t)items, ValueJSON))
    {
       goto done;
@@ -715,7 +750,7 @@ manifest_path(const char* kind)
    }
    if (strcmp(kind, "files") == 0)
    {
-      return "data/backup.manifest";
+      return "backup.manifest";
    }
    if (strcmp(kind, "postgresql") == 0)
    {
@@ -730,6 +765,29 @@ get_string(struct json* input, char* key)
    enum value_type type;
    char* result = (char*)pgmoneta_json_get_typed(input, key, &type);
    return type == ValueString && result != NULL && *result != '\0' ? result : NULL;
+}
+
+static bool
+valid_entry_path(const char* path)
+{
+   if (strlen(path) >= MAX_PATH)
+   {
+      return false;
+   }
+   for (const char* component = path;;)
+   {
+      size_t size = strcspn(component, "/");
+      if (size == 0 || (size == 1 && component[0] == '.') ||
+          (size == 2 && component[0] == '.' && component[1] == '.'))
+      {
+         return false;
+      }
+      if (component[size] == '\0')
+      {
+         return true;
+      }
+      component += size + 1;
+   }
 }
 
 static int
@@ -775,9 +833,9 @@ open_entry_parent(int directory, char* relative, char** name)
 }
 
 static char*
-resolve_backup_link(char* root, char* label, const char* path)
+resolve_backup_link(char* root, char* label, const char* path, bool within_backup)
 {
-   char* base = pgmoneta_format_and_append(NULL, "%s%s", root, label);
+   char* base = pgmoneta_format_and_append(NULL, "%s%s", root, within_backup ? label : "");
    char* target = pgmoneta_format_and_append(NULL, "%s%s/%s", root, label, path);
    char* resolved_base = NULL;
    char* resolved_target = NULL;
@@ -805,11 +863,77 @@ done:
    return result;
 }
 
-static char*
-read_backup_entry(struct main_configuration* config, char* request, bool manifest, char** bytes, size_t* length)
+static int
+open_resolved_entry(int repository, char* root, char* label, const char* path, char* relative, char** entry)
 {
-   const char* error = "{\"Error\":\"Invalid clustering backup entry request\"}";
+   char* target = resolve_backup_link(root, label, path, false);
+   char target_label[CLUSTER_LABEL_LENGTH + 1];
+   struct backup* backup = NULL;
+   int parent = -1;
+
+   if (target == NULL || !valid_entry_path(target) || strlen(target) <= CLUSTER_LABEL_LENGTH ||
+       target[CLUSTER_LABEL_LENGTH] != '/')
+   {
+      goto done;
+   }
+   memcpy(target_label, target, CLUSTER_LABEL_LENGTH);
+   target_label[CLUSTER_LABEL_LENGTH] = '\0';
+   if (!valid_label(target_label))
+   {
+      goto done;
+   }
+   if (strcmp(label, target_label) != 0 &&
+       (load_inventory_item(repository, root, target_label, &backup) || backup == NULL))
+   {
+      goto done;
+   }
+   strcpy(relative, target);
+   parent = open_entry_parent(repository, relative, entry);
+
+done:
+   free(backup);
+   free(target);
+   return parent;
+}
+
+static const char* wal_suffixes[] = {
+   "", ".gz", ".lz4", ".zstd", ".bz2",
+   ".aes", ".gz.aes", ".lz4.aes", ".zstd.aes", ".bz2.aes"};
+
+static const char*
+find_wal_variant(int directory, const char* segment, char* filename, size_t capacity)
+{
+   for (size_t i = 0; i < sizeof(wal_suffixes) / sizeof(wal_suffixes[0]); i++)
+   {
+      struct stat details;
+      snprintf(filename, capacity, "%s%s", segment, wal_suffixes[i]);
+      if (fstatat(directory, filename, &details, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(details.st_mode))
+      {
+         return wal_suffixes[i];
+      }
+   }
+   return NULL;
+}
+
+static bool
+valid_wal_suffix(const char* suffix)
+{
+   for (size_t i = 0; i < sizeof(wal_suffixes) / sizeof(wal_suffixes[0]); i++)
+   {
+      if (strcmp(suffix, wal_suffixes[i]) == 0)
+      {
+         return true;
+      }
+   }
+   return false;
+}
+
+static char*
+read_backup_entry(struct main_configuration* config, char* request, uint8_t command, char** bytes, size_t* length)
+{
+   const char* error = "{\"Error\":\"Invalid clustering backup entry request\",\"Code\":1}";
    const char* path;
+   const char* suffix = NULL;
    struct backup* backup = NULL;
    struct json* input = NULL;
    struct json* response = NULL;
@@ -820,6 +944,8 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
    char* entry_name = NULL;
    char relative[MAX_PATH];
    char* root = NULL;
+   char* wal_root = NULL;
+   char* checksum = NULL;
    char* link = NULL;
    char* data = NULL;
    char* result = NULL;
@@ -830,6 +956,8 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
    int backup_dir = -1;
    int parent = -1;
    int fd = -1;
+   bool manifest = command == CLUSTER_GET_MANIFEST;
+   bool wal = command == CLUSTER_GET_WAL;
    bool active = false;
    bool locked = false;
    size_t count;
@@ -844,7 +972,7 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
    kind = get_string(input, manifest ? "Kind" : "Path");
    offset = (int64_t)pgmoneta_json_get_typed(input, "Offset", &type);
    if (name == NULL || label == NULL || !valid_label(label) || kind == NULL ||
-       (path = manifest ? manifest_path(kind) : kind) == NULL || strlen(path) >= sizeof(relative) ||
+       (path = manifest ? manifest_path(kind) : kind) == NULL || !valid_entry_path(path) ||
        type != ValueInt64 || offset < 0)
    {
       goto done;
@@ -853,18 +981,18 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
    server = find_enabled_server(config, name);
    if (server < 0)
    {
-      error = "{\"Error\":\"Unknown or disabled clustering server\"}";
+      error = "{\"Error\":\"Unknown or disabled clustering server\",\"Code\":4}";
       goto done;
    }
    if (!atomic_compare_exchange_strong(&config->common.servers[server].repository, &active, true))
    {
-      error = "{\"Error\":\"Clustering repository is busy\"}";
+      error = "{\"Error\":\"Clustering repository is busy\",\"Code\":5}";
       goto done;
    }
    locked = true;
    config->common.servers[server].repository_pid = getpid();
 
-   error = "{\"Error\":\"Could not read a local entry for a completed backup\"}";
+   error = "{\"Error\":\"Could not read a local entry for a completed backup\",\"Code\":7}";
    root = pgmoneta_get_server_backup(server);
    if (root == NULL || (directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0 ||
        load_inventory_item(directory, root, label, &backup) || backup == NULL)
@@ -877,14 +1005,54 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
       goto done;
    }
 
-   strcpy(relative, path);
-   parent = open_entry_parent(backup_dir, relative, &entry_name);
+   if (wal)
+   {
+      if (!pgmoneta_is_wal_file((char*)path))
+      {
+         goto done;
+      }
+      wal_root = pgmoneta_get_server_wal(server);
+      if (wal_root == NULL || (parent = open(wal_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+      {
+         goto done;
+      }
+      suffix = find_wal_variant(parent, path, relative, sizeof(relative));
+      if (suffix == NULL)
+      {
+         goto done;
+      }
+      entry_name = relative;
+   }
+   else
+   {
+      strcpy(relative, path);
+      parent = open_entry_parent(backup_dir, relative, &entry_name);
+   }
+   if (!manifest && !wal && parent < 0)
+   {
+      parent = open_resolved_entry(directory, root, label, path, relative, &entry_name);
+   }
    if (parent < 0 || fstatat(parent, entry_name, &details, AT_SYMLINK_NOFOLLOW) != 0)
    {
       goto done;
    }
 
-   if (!manifest && !S_ISREG(details.st_mode))
+   if (!manifest && !wal && S_ISLNK(details.st_mode))
+   {
+      link = resolve_backup_link(root, label, path, true);
+      if (link == NULL)
+      {
+         close(parent);
+         parent = open_resolved_entry(directory, root, label, path, relative, &entry_name);
+         if (parent < 0 || fstatat(parent, entry_name, &details, AT_SYMLINK_NOFOLLOW) != 0 ||
+             !S_ISREG(details.st_mode))
+         {
+            goto done;
+         }
+      }
+   }
+
+   if (!manifest && !wal && !S_ISREG(details.st_mode))
    {
       if (offset != 0 || pgmoneta_json_create(&response))
       {
@@ -900,7 +1068,6 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
       }
       else if (S_ISLNK(details.st_mode))
       {
-         link = resolve_backup_link(root, label, path);
          if (link == NULL || pgmoneta_json_put(response, "Link", (uintptr_t)link, ValueString))
          {
             goto done;
@@ -954,6 +1121,23 @@ read_backup_entry(struct main_configuration* config, char* request, bool manifes
       goto done;
    }
 
+   if (wal && pgmoneta_json_put(response, "Suffix", (uintptr_t)suffix, ValueString))
+   {
+      goto done;
+   }
+
+   if (wal && offset == 0)
+   {
+      char* wal_path = pgmoneta_format_and_append(NULL, "%s%s", wal_root, entry_name);
+      int unavailable = wal_path == NULL || pgmoneta_create_sha512_file(wal_path, &checksum);
+
+      free(wal_path);
+      if (unavailable || pgmoneta_json_put(response, "Checksum", (uintptr_t)checksum, ValueString))
+      {
+         goto done;
+      }
+   }
+
    result = pgmoneta_json_to_string(response, FORMAT_JSON_COMPACT, NULL, 0);
    if (result != NULL)
    {
@@ -979,6 +1163,8 @@ done:
    {
       close(directory);
    }
+   free(wal_root);
+   free(checksum);
    if (locked)
    {
       config->common.servers[server].repository_pid = 0;
@@ -997,6 +1183,7 @@ int
 pgmoneta_clustering_serve(SSL_CTX* context, int fd)
 {
    struct main_configuration* config = (struct main_configuration*)shmem;
+   const char* identity;
    char header[CLUSTER_HEADER_SIZE];
    char request[CLUSTER_MAX_REQUEST + 1];
    char* response = NULL;
@@ -1027,7 +1214,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    }
 
    if (handshake(session, true, deadline) ||
-       !authorized_peer(session, &config->cluster) ||
+       (identity = authorized_peer(session, &config->cluster)) == NULL ||
        transfer(session, false, header, sizeof(header), deadline) ||
        memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
        header[7] != CLUSTER_REQUEST)
@@ -1042,43 +1229,43 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    }
    if (pgmoneta_read_uint16(header + 4) != CLUSTER_PROTOCOL_VERSION)
    {
-      payload = "{\"Error\":\"Unsupported clustering protocol version\"}";
+      payload = "{\"Error\":\"Unsupported clustering protocol version\",\"Code\":2}";
    }
-   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST && header[6] != CLUSTER_GET_ENTRY)
+   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST && header[6] != CLUSTER_GET_ENTRY && header[6] != CLUSTER_GET_WAL)
    {
-      payload = "{\"Error\":\"Unknown clustering command\"}";
+      payload = "{\"Error\":\"Unknown clustering command\",\"Code\":3}";
    }
    else if (size == 0 || transfer(session, false, request, size, deadline) ||
             memchr(request, '\0', size) != NULL)
    {
-      payload = "{\"Error\":\"Invalid clustering request\"}";
+      payload = "{\"Error\":\"Invalid clustering request\",\"Code\":1}";
    }
    else if (header[6] == CLUSTER_GET_BACKUPS)
    {
       request[size] = '\0';
       response = backup_inventory(config, request);
-      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering backups\"}";
+      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering backups\",\"Code\":6}";
    }
-   else if (header[6] == CLUSTER_GET_MANIFEST || header[6] == CLUSTER_GET_ENTRY)
+   else if (header[6] == CLUSTER_GET_MANIFEST || header[6] == CLUSTER_GET_ENTRY || header[6] == CLUSTER_GET_WAL)
    {
       request[size] = '\0';
-      response = read_backup_entry(config, request, header[6] == CLUSTER_GET_MANIFEST, &bytes, &length);
-      payload = response != NULL ? response : "{\"Error\":\"Could not read clustering backup entry\"}";
+      response = read_backup_entry(config, request, (uint8_t)header[6], &bytes, &length);
+      payload = response != NULL ? response : "{\"Error\":\"Could not read clustering backup entry\",\"Code\":7}";
    }
-   else if (size == 2 && memcmp(request, "{}", 2) == 0)
+   else if (header[6] == CLUSTER_GET_SERVERS && size == 2 && memcmp(request, "{}", 2) == 0)
    {
       response = server_inventory(config);
-      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering servers\"}";
+      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering servers\",\"Code\":6}";
    }
    else
    {
-      payload = "{\"Error\":\"Invalid clustering request\"}";
+      payload = "{\"Error\":\"Invalid clustering request\",\"Code\":1}";
    }
 
    size = strlen(payload);
    if (size > CLUSTER_MAX_PAYLOAD)
    {
-      payload = "{\"Error\":\"Clustering response exceeds the size limit\"}";
+      payload = "{\"Error\":\"Clustering response exceeds the size limit\",\"Code\":8}";
       size = strlen(payload);
       length = 0;
    }
@@ -1173,25 +1360,24 @@ connect_peer(struct clustering_peer* peer, int64_t deadline)
 }
 
 static int
-read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertised_scope* scopes, size_t* count)
+peer_request(SSL_CTX* context, struct clustering_peer* peer, uint8_t command, char* request, struct json** result, char* data, size_t* length)
 {
-   char header[CLUSTER_HEADER_SIZE] = {'P', 'G', 'M', 'C', 0, CLUSTER_PROTOCOL_VERSION, CLUSTER_GET_SERVERS, CLUSTER_REQUEST};
-   char request[] = "{}";
+   char header[CLUSTER_HEADER_SIZE] = {'P', 'G', 'M', 'C', 0, CLUSTER_PROTOCOL_VERSION, command, CLUSTER_REQUEST};
+   size_t request_size = strlen(request);
    char* payload = NULL;
    SSL* session = NULL;
    struct json* response = NULL;
-   struct json* servers;
-   struct json_iterator* iterator = NULL;
-   enum value_type type;
    int64_t deadline = monotonic_milliseconds();
    uint32_t size;
-   size_t received = 0;
-   char* identity;
    int fd = -1;
    int status = 1;
 
-   *count = 0;
-   if (deadline < 0)
+   *result = NULL;
+   if (length != NULL)
+   {
+      *length = 0;
+   }
+   if (deadline < 0 || request_size == 0 || request_size > CLUSTER_MAX_REQUEST)
    {
       goto done;
    }
@@ -1214,13 +1400,13 @@ read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertis
       goto done;
    }
 
-   pgmoneta_write_uint32(header + 8, sizeof(request) - 1);
+   pgmoneta_write_uint32(header + 8, request_size);
    if (transfer(session, true, header, sizeof(header), deadline) ||
-       transfer(session, true, request, sizeof(request) - 1, deadline) ||
+       transfer(session, true, request, request_size, deadline) ||
        transfer(session, false, header, sizeof(header), deadline) ||
        memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
        pgmoneta_read_uint16(header + 4) != CLUSTER_PROTOCOL_VERSION ||
-       header[6] != CLUSTER_GET_SERVERS || header[7] != CLUSTER_RESPONSE)
+       header[6] != command || header[7] != CLUSTER_RESPONSE)
    {
       goto done;
    }
@@ -1239,6 +1425,62 @@ read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertis
    payload[size] = '\0';
    if (pgmoneta_json_parse_string(payload, &response) || response->type != JSONItem ||
        pgmoneta_json_contains_key(response, "Error"))
+   {
+      goto done;
+   }
+   if (data != NULL && length != NULL)
+   {
+      enum value_type type;
+      int64_t bytes = (int64_t)pgmoneta_json_get_typed(response, "Bytes", &type);
+
+      if (type == ValueNone && command == CLUSTER_GET_ENTRY && get_string(response, "Link") != NULL)
+      {
+         bytes = 0;
+      }
+      else if (type != ValueInt64 || bytes < 0 || bytes > CLUSTER_MAX_PAYLOAD)
+      {
+         goto done;
+      }
+      if (bytes > 0 &&
+          (transfer(session, false, header, sizeof(header), deadline) ||
+           memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
+           pgmoneta_read_uint16(header + 4) != CLUSTER_PROTOCOL_VERSION ||
+           header[6] != command || header[7] != CLUSTER_DATA ||
+           pgmoneta_read_uint32(header + 8) != (uint32_t)bytes ||
+           transfer(session, false, data, (size_t)bytes, deadline)))
+      {
+         goto done;
+      }
+      *length = (size_t)bytes;
+   }
+   *result = response;
+   response = NULL;
+   status = 0;
+
+done:
+   pgmoneta_json_destroy(response);
+   free(payload);
+   SSL_free(session);
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   return status;
+}
+
+static int
+read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertised_scope* scopes, size_t* count)
+{
+   struct json* response = NULL;
+   struct json* servers;
+   struct json_iterator* iterator = NULL;
+   enum value_type type;
+   size_t received = 0;
+   char* identity;
+   int status = 1;
+
+   *count = 0;
+   if (peer_request(context, peer, CLUSTER_GET_SERVERS, "{}", &response, NULL, NULL))
    {
       goto done;
    }
@@ -1282,12 +1524,779 @@ read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertis
 done:
    pgmoneta_json_iterator_destroy(iterator);
    pgmoneta_json_destroy(response);
-   free(payload);
-   SSL_free(session);
-   if (fd >= 0)
+   return status;
+}
+
+struct receive_backup
+{
+   char label[CLUSTER_LABEL_LENGTH + 1];
+   char parent[CLUSTER_LABEL_LENGTH + 1];
+};
+
+static int
+entry_request(SSL_CTX* context, struct clustering_peer* peer, char* server, char* label,
+              char* path, uint64_t offset, char* buffer, size_t* length, uint64_t* size, char** wal_hash, char** wal_suffix, char** link_target)
+{
+   struct json* request = NULL;
+   struct json* response = NULL;
+   char* payload = NULL;
+   enum value_type type;
+   int64_t total;
+   int64_t position;
+   int status = 1;
+
+   if (pgmoneta_json_create(&request) ||
+       pgmoneta_json_put(request, "Server", (uintptr_t)server, ValueString) ||
+       pgmoneta_json_put(request, "Label", (uintptr_t)label, ValueString) ||
+       pgmoneta_json_put(request, "Path", (uintptr_t)path, ValueString) ||
+       pgmoneta_json_put(request, "Offset", (uintptr_t)offset, ValueUInt64))
    {
-      close(fd);
+      goto done;
    }
+   payload = pgmoneta_json_to_string(request, FORMAT_JSON_COMPACT, NULL, 0);
+   if (payload == NULL || peer_request(context, peer, wal_hash != NULL ? CLUSTER_GET_WAL : CLUSTER_GET_ENTRY, payload, &response, buffer, length))
+   {
+      goto done;
+   }
+   if (link_target != NULL && offset == 0)
+   {
+      char* link = get_string(response, "Link");
+      if (link != NULL)
+      {
+         if (valid_entry_path(link) && (*link_target = strdup(link)) != NULL)
+         {
+            status = 0;
+         }
+         goto done;
+      }
+   }
+   total = (int64_t)pgmoneta_json_get_typed(response, "Size", &type);
+   if (type != ValueInt64 || total < 0 || (uint64_t)total < offset || (uint64_t)total > *size ||
+       *length != MIN((uint64_t)total - offset, CLUSTER_MAX_PAYLOAD))
+   {
+      goto done;
+   }
+   position = (int64_t)pgmoneta_json_get_typed(response, "Offset", &type);
+   if (type != ValueInt64 || position < 0 || (uint64_t)position != offset)
+   {
+      goto done;
+   }
+   if (wal_suffix != NULL)
+   {
+      char* suffix = (char*)pgmoneta_json_get_typed(response, "Suffix", &type);
+      if (type != ValueString || suffix == NULL || !valid_wal_suffix(suffix) ||
+          (offset > 0 && strcmp(suffix, *wal_suffix) != 0))
+      {
+         goto done;
+      }
+      if (offset == 0 && (*wal_suffix = strdup(suffix)) == NULL)
+      {
+         goto done;
+      }
+   }
+   if (wal_hash != NULL && offset == 0)
+   {
+      char* checksum = get_string(response, "Checksum");
+
+      if (checksum == NULL || strlen(checksum) != 128 || strspn(checksum, "0123456789abcdefABCDEF") != 128 ||
+          (*wal_hash = strdup(checksum)) == NULL)
+      {
+         goto done;
+      }
+   }
+   *size = (uint64_t)total;
+   status = 0;
+
+done:
+   free(payload);
+   pgmoneta_json_destroy(request);
+   pgmoneta_json_destroy(response);
+   return status;
+}
+
+static int
+fetch_file(SSL_CTX* context, struct clustering_peer* peer, char* server, char* label,
+           char* path, char* destination, uint64_t limit, char* expected_hash, char** wal_suffix, unsigned int link_depth)
+{
+   char buffer[CLUSTER_MAX_PAYLOAD];
+   char* hash = NULL;
+   char* wal_hash = NULL;
+   char* link_target = NULL;
+   char* target_file = NULL;
+   char* relative_link = NULL;
+   FILE* file = NULL;
+   size_t length;
+   uint64_t offset = 0;
+   uint64_t size = limit;
+   int status = 1;
+
+   if (pgmoneta_fopen_secure(destination, "wx", &file))
+   {
+      if (expected_hash != NULL && !pgmoneta_create_sha512_file(destination, &hash) &&
+          strcasecmp(hash, expected_hash) == 0)
+      {
+         status = 0;
+      }
+      goto done;
+   }
+
+   do
+   {
+      uint64_t previous_size = size;
+      if (entry_request(context, peer, server, label, path, offset, buffer, &length, &size,
+                        wal_suffix != NULL ? &wal_hash : NULL, wal_suffix, expected_hash != NULL && link_depth < 4 ? &link_target : NULL))
+      {
+         goto done;
+      }
+      if (link_target != NULL)
+      {
+         size_t prefix = strlen(destination) - strlen(path);
+         char* separator;
+
+         if (fclose(file) != 0)
+         {
+            file = NULL;
+            goto done;
+         }
+         file = NULL;
+         target_file = pgmoneta_format_and_append(NULL, "%.*s%s", (int)prefix, destination, link_target);
+         if (target_file == NULL || strcmp(target_file, destination) == 0 || unlink(destination) != 0)
+         {
+            goto done;
+         }
+         separator = strrchr(target_file, '/');
+         *separator = '\0';
+         if (pgmoneta_mkdir(target_file))
+         {
+            goto done;
+         }
+         *separator = '/';
+         if (fetch_file(context, peer, server, label, link_target, target_file, limit, expected_hash, NULL, link_depth + 1))
+         {
+            goto done;
+         }
+         for (const char* component = path; *component != '\0'; component++)
+         {
+            if (*component == '/')
+            {
+               relative_link = pgmoneta_append(relative_link, "../");
+            }
+         }
+         relative_link = pgmoneta_append(relative_link, link_target);
+         if (relative_link != NULL && symlink(relative_link, destination) == 0)
+         {
+            status = 0;
+         }
+         goto done;
+      }
+      if ((offset > 0 && size != previous_size) || fwrite(buffer, 1, length, file) != length)
+      {
+         goto done;
+      }
+      offset += length;
+   }
+   while (offset < size);
+
+   if (fflush(file) != 0 || fsync(fileno(file)) != 0)
+   {
+      goto done;
+   }
+   if (wal_suffix != NULL)
+   {
+      expected_hash = wal_hash;
+   }
+   if (expected_hash != NULL &&
+       (pgmoneta_create_sha512_file(destination, &hash) || strcasecmp(hash, expected_hash) != 0))
+   {
+      goto done;
+   }
+   status = 0;
+
+done:
+   free(link_target);
+   free(target_file);
+   free(relative_link);
+   free(wal_hash);
+   free(hash);
+   if (file != NULL && fclose(file) != 0)
+   {
+      status = 1;
+   }
+   return status;
+}
+
+static int
+read_remote_inventory(SSL_CTX* context, struct clustering_peer* peer, char* server,
+                      struct receive_backup* backups, size_t* count, int* wal_size)
+{
+   struct json* request = NULL;
+   struct json* response = NULL;
+   struct json* list;
+   struct json_iterator* iterator = NULL;
+   char* payload = NULL;
+   char* advertised;
+   enum value_type type;
+   int status = 1;
+
+   *count = 0;
+   if (pgmoneta_json_create(&request) || pgmoneta_json_put(request, "Server", (uintptr_t)server, ValueString))
+   {
+      goto done;
+   }
+   payload = pgmoneta_json_to_string(request, FORMAT_JSON_COMPACT, NULL, 0);
+   if (payload == NULL || peer_request(context, peer, CLUSTER_GET_BACKUPS, payload, &response, NULL, NULL))
+   {
+      goto done;
+   }
+   advertised = get_string(response, "Server");
+   list = (struct json*)pgmoneta_json_get_typed(response, "Backups", &type);
+   if (advertised == NULL || strcmp(advertised, server) != 0 || type != ValueJSON || list == NULL)
+   {
+      goto done;
+   }
+   int64_t segment_size = (int64_t)pgmoneta_json_get_typed(response, "WALSize", &type);
+   if (type != ValueInt64 || segment_size < 0 || segment_size > 1024 * 1024 * 1024 ||
+       (segment_size > 0 && (segment_size < 1024 * 1024 || (segment_size & (segment_size - 1)) != 0)))
+   {
+      goto done;
+   }
+   *wal_size = (int)segment_size;
+   if (list->type == JSONUnknown)
+   {
+      status = 0;
+      goto done;
+   }
+   if (list->type != JSONArray || pgmoneta_json_iterator_create(list, &iterator))
+   {
+      goto done;
+   }
+   while (pgmoneta_json_iterator_next(iterator))
+   {
+      struct json* item;
+      char* label;
+      char* parent;
+      int64_t backup_type;
+
+      if (*count >= CLUSTER_MAX_BACKUPS || iterator->value->type != ValueJSON)
+      {
+         goto done;
+      }
+      item = (struct json*)pgmoneta_value_data(iterator->value);
+      label = get_string(item, "Label");
+      parent = get_string(item, "Parent");
+      backup_type = (int64_t)pgmoneta_json_get_typed(item, "Type", &type);
+      if (label == NULL || !valid_label(label) || type != ValueInt64 ||
+          (backup_type != TYPE_FULL && backup_type != TYPE_INCREMENTAL) ||
+          (backup_type == TYPE_INCREMENTAL &&
+           (parent == NULL || !valid_label(parent) || strcmp(parent, label) >= 0)))
+      {
+         goto done;
+      }
+      strcpy(backups[*count].label, label);
+      if (backup_type == TYPE_INCREMENTAL)
+      {
+         strcpy(backups[*count].parent, parent);
+      }
+      (*count)++;
+   }
+   status = 0;
+
+done:
+   free(payload);
+   pgmoneta_json_iterator_destroy(iterator);
+   pgmoneta_json_destroy(request);
+   pgmoneta_json_destroy(response);
+   return status;
+}
+
+static int
+compare_backup_labels(const void* first, const void* second)
+{
+   const struct receive_backup* a = first;
+   const struct receive_backup* b = second;
+   return strcmp(a->label, b->label);
+}
+
+static int
+fetch_manifest_files(SSL_CTX* context, struct clustering_peer* peer, char* server,
+                     char* label, char* stage, char* checksum_path)
+{
+   FILE* checksums = fopen(checksum_path, "r");
+   char line[4096];
+   size_t count = 0;
+   int status = 1;
+
+   if (checksums == NULL)
+   {
+      return 1;
+   }
+   while (fgets(line, sizeof(line), checksums) != NULL)
+   {
+      char* expected = NULL;
+      char* relative = NULL;
+      char* destination = NULL;
+      char* separator;
+      int result;
+
+      if (pgmoneta_parse_sha512_entry(line, &expected, &relative))
+      {
+         goto done;
+      }
+      if (strcmp(relative, "backup.info") == 0)
+      {
+         continue;
+      }
+
+      destination = pgmoneta_format_and_append(NULL, "%s/%s", stage, relative);
+      if (destination == NULL)
+      {
+         goto done;
+      }
+      separator = strrchr(destination, '/');
+      *separator = '\0';
+      result = pgmoneta_mkdir(destination);
+      *separator = '/';
+      if (!result)
+      {
+         uint64_t limit = strcmp(relative, "backup.manifest") == 0 ? 64ULL * 1024 * 1024 : 4ULL * 1024 * 1024 * 1024 * 1024;
+         result = fetch_file(context, peer, server, label, relative, destination, limit, expected, NULL, 0);
+      }
+      free(destination);
+      if (result)
+      {
+         pgmoneta_log_debug("Could not verify clustered file %s in %s/%s", relative, server, label);
+         goto done;
+      }
+      count++;
+   }
+   if (!ferror(checksums) && count > 0)
+   {
+      status = 0;
+   }
+
+done:
+   fclose(checksums);
+   return status;
+}
+
+static int
+receive_wal(SSL_CTX* context, struct clustering_peer* peer, int server, char* name,
+            struct backup* backup, char* stage, int wal_size)
+{
+   uint64_t start = ((uint64_t)backup->start_lsn_hi32 << 32) | backup->start_lsn_lo32;
+   uint64_t end = ((uint64_t)backup->end_lsn_hi32 << 32) | backup->end_lsn_lo32;
+   char* wal = NULL;
+   char* segment = NULL;
+   char* temporary = NULL;
+   char* destination = NULL;
+   char* suffix = NULL;
+   struct stat details;
+   char* incoming_hash = NULL;
+   char* existing_hash = NULL;
+   uint64_t first;
+   uint64_t last;
+   int status = 1;
+
+   if (backup->wal[0] == '\0')
+   {
+      return 0;
+   }
+   if (wal_size == 0 || backup->start_timeline == 0 || backup->start_timeline != backup->end_timeline || end <= start)
+   {
+      goto done;
+   }
+   first = start / (uint64_t)wal_size;
+   last = (end - 1) / (uint64_t)wal_size;
+   if (last - first >= CLUSTER_MAX_WAL_SEGMENTS)
+   {
+      goto done;
+   }
+   wal = pgmoneta_get_server_wal(server);
+   temporary = pgmoneta_format_and_append(NULL, "%s/.wal", stage);
+   if (wal == NULL || temporary == NULL || pgmoneta_mkdir(wal))
+   {
+      goto done;
+   }
+   for (uint64_t number = first; number <= last; number++)
+   {
+      segment = pgmoneta_wal_file_name(backup->start_timeline, number, wal_size);
+      if (segment == NULL || (number == first && strcmp(segment, backup->wal) != 0))
+      {
+         goto done;
+      }
+      if (fetch_file(context, peer, name, backup->label, segment, temporary,
+                     (uint64_t)wal_size + (uint64_t)wal_size / 16 + 65536, NULL, &suffix, 0))
+      {
+         goto done;
+      }
+      if (*suffix == '\0' && (stat(temporary, &details) != 0 || details.st_size != wal_size))
+      {
+         goto done;
+      }
+      destination = pgmoneta_format_and_append(NULL, "%s%s%s", wal, segment, suffix);
+      if (destination == NULL)
+      {
+         goto done;
+      }
+      if (link(temporary, destination) != 0 &&
+          (errno != EEXIST || pgmoneta_create_sha512_file(temporary, &incoming_hash) ||
+           pgmoneta_create_sha512_file(destination, &existing_hash) ||
+           strcmp(incoming_hash, existing_hash) != 0))
+      {
+         goto done;
+      }
+      if (unlink(temporary) != 0)
+      {
+         goto done;
+      }
+      free(suffix);
+      suffix = NULL;
+      free(segment);
+      segment = NULL;
+      free(destination);
+      destination = NULL;
+      free(incoming_hash);
+      incoming_hash = NULL;
+      free(existing_hash);
+      existing_hash = NULL;
+   }
+   status = 0;
+
+done:
+   if (status != 0)
+   {
+      pgmoneta_log_warn("Required WAL is missing or unsupported for cluster backup %s/%s", name, backup->label);
+   }
+   free(suffix);
+   free(wal);
+   free(segment);
+   free(temporary);
+   free(destination);
+   free(incoming_hash);
+   free(existing_hash);
+   return status;
+}
+
+static int
+sync_directory(char* path)
+{
+   int directory = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+   int status = 1;
+
+   if (directory >= 0)
+   {
+      status = fsync(directory) != 0;
+      close(directory);
+   }
+   return status;
+}
+
+static int
+stage_marker(const char* directory, const char* owner, bool create)
+{
+   char* path = pgmoneta_format_and_append(NULL, "%s/.cluster-receive", directory);
+   FILE* file = NULL;
+   char line[CLUSTERING_NAME_MAX + 2];
+   int status = 1;
+
+   if (path == NULL || pgmoneta_fopen_secure(path, create ? "wx" : "r", &file))
+   {
+      goto done;
+   }
+   if (create)
+   {
+      status = fputs(owner, file) < 0 || fflush(file) != 0 || fsync(fileno(file)) != 0;
+   }
+   else
+   {
+      status = fgets(line, sizeof(line), file) == NULL || strcasecmp(line, owner) != 0;
+   }
+
+done:
+   if (file != NULL && fclose(file) != 0)
+   {
+      status = 1;
+   }
+   free(path);
+   return status;
+}
+
+static void
+clear_stages(int server, const char* owner)
+{
+   char* root = pgmoneta_get_server(server);
+   DIR* directory = root != NULL ? opendir(root) : NULL;
+   struct dirent* entry;
+
+   if (directory != NULL)
+   {
+      while ((entry = readdir(directory)) != NULL)
+      {
+         struct stat details;
+         char* path;
+
+         if (strncmp(entry->d_name, ".cluster-receive-", 17) != 0 ||
+             strlen(entry->d_name) != 17 + CLUSTER_LABEL_LENGTH + 7 ||
+             fstatat(dirfd(directory), entry->d_name, &details, AT_SYMLINK_NOFOLLOW) != 0 ||
+             !S_ISDIR(details.st_mode) || details.st_uid != geteuid() || (details.st_mode & 077) != 0)
+         {
+            continue;
+         }
+         path = pgmoneta_format_and_append(NULL, "%s%s", root, entry->d_name);
+         if (path != NULL && stage_marker(path, owner, false) == 0)
+         {
+            pgmoneta_delete_directory(path);
+         }
+         free(path);
+      }
+      closedir(directory);
+   }
+   free(root);
+}
+
+static int
+receive_directories(char* stage)
+{
+   char* manifest = pgmoneta_format_and_append(NULL, "%s/backup.manifest", stage);
+   struct deque* directories = NULL;
+   struct deque_iterator* iterator = NULL;
+   int status = 1;
+
+   if (manifest == NULL)
+   {
+      goto done;
+   }
+   if (!pgmoneta_exists(manifest))
+   {
+      status = 0;
+      goto done;
+   }
+   if (pgmoneta_manifest_get_directories(manifest, &directories) ||
+       pgmoneta_deque_iterator_create(directories, &iterator))
+   {
+      goto done;
+   }
+   while (pgmoneta_deque_iterator_next(iterator))
+   {
+      char* path = NULL;
+      if (!valid_entry_path(iterator->tag))
+      {
+         goto done;
+      }
+      path = pgmoneta_format_and_append(NULL, "%s/data/%s", stage, iterator->tag);
+      if (path == NULL || pgmoneta_mkdir(path))
+      {
+         free(path);
+         goto done;
+      }
+      free(path);
+   }
+   status = 0;
+
+done:
+   pgmoneta_deque_iterator_destroy(iterator);
+   pgmoneta_deque_destroy(directories);
+   free(manifest);
+   return status;
+}
+
+static bool
+received_parent(int server, char* label, const char* owner)
+{
+   char* path = pgmoneta_get_server_backup_identifier(server, label);
+   bool valid = path != NULL && stage_marker(path, owner, false) == 0 &&
+                pgmoneta_is_backup_valid(server, label);
+   free(path);
+   return valid;
+}
+
+static int
+receive_backup(SSL_CTX* context, struct clustering_peer* peer, int server, struct receive_backup* remote, int wal_size)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+   struct server* target = &config->common.servers[server];
+   char* root = pgmoneta_get_server(server);
+   char* repository = pgmoneta_get_server_backup(server);
+   char* destination = NULL;
+   char* stage = NULL;
+   char* info = NULL;
+   char* checksums = NULL;
+   char* confirmation = NULL;
+   char* sha512 = NULL;
+   struct backup* backup = NULL;
+   struct stat details;
+   bool owned = false;
+   bool active = false;
+   bool locked = false;
+   int status = 1;
+
+   if (root == NULL || repository == NULL || pgmoneta_mkdir(repository))
+   {
+      goto done;
+   }
+   destination = pgmoneta_format_and_append(NULL, "%s%s", repository, remote->label);
+   if (destination == NULL)
+   {
+      goto done;
+   }
+   if (lstat(destination, &details) == 0)
+   {
+      if (S_ISDIR(details.st_mode) && stage_marker(destination, peer->identity, false) == 0)
+      {
+         status = 0;
+      }
+      else
+      {
+         pgmoneta_log_warn("Local copy conflicts with received backup %s/%s from %s",
+                           target->name, remote->label, peer->identity);
+      }
+      goto done;
+   }
+   if (errno != ENOENT)
+   {
+      goto done;
+   }
+   if (remote->parent[0] != '\0' && !received_parent(server, remote->parent, peer->identity))
+   {
+      goto done;
+   }
+   stage = pgmoneta_format_and_append(NULL, "%s.cluster-receive-%s-XXXXXX", root, remote->label);
+   if (stage == NULL || mkdtemp(stage) == NULL)
+   {
+      goto done;
+   }
+   owned = true;
+   if (stage_marker(stage, peer->identity, true))
+   {
+      goto done;
+   }
+   info = pgmoneta_format_and_append(NULL, "%s/backup.info", stage);
+   checksums = pgmoneta_format_and_append(NULL, "%s/backup.sha512", stage);
+   confirmation = pgmoneta_format_and_append(NULL, "%s/.confirm", stage);
+   if (info == NULL || checksums == NULL || confirmation == NULL ||
+       fetch_file(context, peer, target->name, remote->label, "backup.info", info, 1024 * 1024, NULL, NULL, 0) ||
+       pgmoneta_load_info_file(info, &backup) || backup->valid != VALID_TRUE ||
+       strcmp(backup->label, remote->label) != 0 || strcmp(backup->parent_label, remote->parent) != 0 ||
+       backup->type != (remote->parent[0] == '\0' ? TYPE_FULL : TYPE_INCREMENTAL) ||
+       fetch_file(context, peer, target->name, remote->label, "backup.sha512", checksums, 512ULL * 1024 * 1024, NULL, NULL, 0) ||
+       fetch_manifest_files(context, peer, target->name, remote->label, stage, checksums) ||
+       receive_directories(stage) ||
+       receive_wal(context, peer, server, target->name, backup, stage, wal_size) ||
+       pgmoneta_create_sha512_file(checksums, &sha512) ||
+       fetch_file(context, peer, target->name, remote->label, "backup.sha512", confirmation, 512ULL * 1024 * 1024, sha512, NULL, 0) ||
+       unlink(confirmation) != 0 || sync_directory(stage))
+   {
+      goto done;
+   }
+
+   if (!atomic_compare_exchange_strong(&target->repository, &active, true))
+   {
+      goto done;
+   }
+   locked = true;
+   target->repository_pid = getpid();
+   if ((remote->parent[0] != '\0' && !received_parent(server, remote->parent, peer->identity)) ||
+       lstat(destination, &details) == 0 || errno != ENOENT ||
+       rename(stage, destination) != 0)
+   {
+      goto done;
+   }
+   owned = false;
+   if (sync_directory(repository) || sync_directory(root))
+   {
+      pgmoneta_log_warn("Could not sync repository directories for received backup %s/%s", target->name, remote->label);
+      goto done;
+   }
+   pgmoneta_log_info("Received backup %s/%s from cluster peer %s", target->name, remote->label, peer->identity);
+   status = 0;
+
+done:
+   if (locked)
+   {
+      target->repository_pid = 0;
+      atomic_store(&target->repository, false);
+   }
+   if (owned)
+   {
+      pgmoneta_delete_directory(stage);
+   }
+   free(root);
+   free(repository);
+   free(destination);
+   free(stage);
+   free(info);
+   free(checksums);
+   free(confirmation);
+   free(sha512);
+   free(backup);
+   return status;
+}
+
+static void
+report_absent_backups(int server, char* name, struct receive_backup* remote, size_t count)
+{
+   char* root = pgmoneta_get_server_backup(server);
+   struct backup** local = NULL;
+   int items = 0;
+
+   if (root != NULL && !pgmoneta_load_infos(root, &items, &local))
+   {
+      for (int i = 0; i < items; i++)
+      {
+         bool present = false;
+         for (size_t j = 0; j < count; j++)
+         {
+            if (strcmp(local[i]->label, remote[j].label) == 0)
+            {
+               present = true;
+               break;
+            }
+         }
+         if (!present && local[i]->valid == VALID_TRUE)
+         {
+            pgmoneta_log_debug("Received backup %s/%s is absent from the source inventory and remains local",
+                               name, local[i]->label);
+         }
+         free(local[i]);
+      }
+   }
+   free(local);
+   free(root);
+}
+
+static int
+reconcile_backups(SSL_CTX* context, struct clustering_peer* peer, int server, char* name)
+{
+   struct receive_backup* backups = calloc(CLUSTER_MAX_BACKUPS, sizeof(struct receive_backup));
+   size_t count;
+   int wal_size = 0;
+   int status = 1;
+
+   if (backups == NULL)
+   {
+      return 1;
+   }
+   if (read_remote_inventory(context, peer, name, backups, &count, &wal_size))
+   {
+      goto done;
+   }
+
+   report_absent_backups(server, name, backups, count);
+   qsort(backups, count, sizeof(struct receive_backup), compare_backup_labels);
+   status = 0;
+   for (size_t i = 0; i < count; i++)
+   {
+      if ((i > 0 && strcmp(backups[i - 1].label, backups[i].label) == 0) ||
+          receive_backup(context, peer, server, &backups[i], wal_size))
+      {
+         pgmoneta_log_warn("Could not receive backup %s/%s from cluster peer %s", name, backups[i].label, peer->identity);
+         status = 1;
+         break;
+      }
+   }
+
+done:
+   free(backups);
    return status;
 }
 
@@ -1299,6 +2308,15 @@ pgmoneta_clustering_discover(void)
    SSL_CTX* context = NULL;
    size_t count = 0;
    bool failure = false;
+
+   for (int i = 0; i < config->common.number_of_servers; i++)
+   {
+      if (config->common.servers[i].cluster_source[0] != '\0')
+      {
+         alarm(3600);
+         clear_stages(i, config->common.servers[i].cluster_source);
+      }
+   }
 
    if (create_tls_context(config, false, &context))
    {
@@ -1314,7 +2332,7 @@ pgmoneta_clustering_discover(void)
    for (int i = 0; i < config->common.number_of_servers; i++)
    {
       struct server* server = &config->common.servers[i];
-      if (server->cluster_enabled)
+      if (server->cluster_enabled && server->cluster_source[0] == '\0')
       {
          scopes[count].owner = config->cluster.identity;
          memcpy(scopes[count].name, server->name, sizeof(scopes[count].name));
@@ -1345,6 +2363,43 @@ pgmoneta_clustering_discover(void)
                               scopes[i].name, scopes[i].owner, scopes[j].owner);
             failure = true;
             break;
+         }
+      }
+   }
+   if (!failure)
+   {
+      for (int i = 0; i < config->common.number_of_servers; i++)
+      {
+         struct server* target = &config->common.servers[i];
+         bool available = false;
+
+         if (target->cluster_source[0] == '\0')
+         {
+            continue;
+         }
+         for (size_t j = 0; j < count; j++)
+         {
+            if (strcmp(scopes[j].name, target->name) == 0 &&
+                strcasecmp(scopes[j].owner, target->cluster_source) == 0)
+            {
+               available = true;
+               break;
+            }
+         }
+         if (!available)
+         {
+            pgmoneta_log_debug("Cluster source for %s did not advertise the scope", target->name);
+            continue;
+         }
+         for (int j = 0; j < config->cluster.number_of_peers; j++)
+         {
+            struct clustering_peer* peer = &config->cluster.peers[j];
+            if (strcasecmp(peer->identity, target->cluster_source) == 0 &&
+                reconcile_backups(context, peer, i, target->name))
+            {
+               failure = true;
+               break;
+            }
          }
       }
    }

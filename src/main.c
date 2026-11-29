@@ -3201,6 +3201,10 @@ wal_streaming_cb(struct ev_loop* loop __attribute__((unused)), ev_periodic* w __
 
    for (int i = 0; i < config->common.number_of_servers; i++)
    {
+      if (config->common.servers[i].cluster_source[0] != '\0')
+      {
+         continue;
+      }
       if (keep_running && config->common.servers[i].wal_streaming <= 0)
       {
          start = false;
@@ -3435,6 +3439,10 @@ init_receivewal(int server)
    struct main_configuration* config;
 
    config = (struct main_configuration*)shmem;
+   if (config->common.servers[server].cluster_source[0] != '\0')
+   {
+      return 0;
+   }
 
    if (strlen(config->common.servers[server].follow) == 0)
    {
@@ -3498,6 +3506,10 @@ init_replication_slot(int server)
    bool create_slot = false;
 
    config = (struct main_configuration*)shmem;
+   if (config->common.servers[server].cluster_source[0] != '\0')
+   {
+      return 0;
+   }
 
    pgmoneta_memory_init();
 
