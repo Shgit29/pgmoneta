@@ -75,6 +75,24 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer);
 int
 pgmoneta_clustering_validate(struct main_configuration* config);
 
+/**
+ * Load the listener's certificate, private key and dedicated trust store.
+ * @param config Main configuration
+ * @param context Outgoing ownership of the TLS context
+ * @return 0 on success, otherwise 1
+ */
+int
+pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context);
+
+/**
+ * Handle one request from a mutually authenticated cluster peer.
+ * @param context TLS context
+ * @param fd Accepted socket, kept open by the caller
+ * @return 0 on success, otherwise 1
+ */
+int
+pgmoneta_clustering_serve(SSL_CTX* context, int fd);
+
 #ifdef __cplusplus
 }
 #endif

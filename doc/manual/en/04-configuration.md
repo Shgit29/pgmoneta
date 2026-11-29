@@ -348,6 +348,19 @@ The `pgmoneta_cli` configuration defines defaults for the `pgmoneta-cli` client.
 | log_line_prefix | %Y-%m-%d %H:%M:%S | String | No | strftime(3) format prefix for log lines. |
 
 
+## Backup distribution listener
+
+`cluster_port` in the `[pgmoneta]` section defaults to zero, which disables the
+listener. To enable it, set a TCP port, a DNS name in `cluster_id`, a trusted CA
+file in `cluster_ca_file`, and the node certificate and private key in
+`tls_cert_file` and `tls_key_file`. The certificate must include the node's ID
+as a DNS Subject Alternative Name. Set one `cluster_peer` entry per allowed
+peer using `name@host:port` or `name@[IPv6]:port`. The peer name identifies its
+certificate independently of the connection address.
+
+Set `cluster_enabled = on` in each server section whose local server name should be advertised to peers. It defaults to off. Restart the
+daemon after changing these settings.
+
 ## Configuration Directory
 
 You can specify a directory for all configuration files using the `-D` flag (or `--directory`).

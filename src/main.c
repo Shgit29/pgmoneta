@@ -96,6 +96,7 @@ static void accept_mgt_cb(struct ev_loop* loop, struct ev_io* watcher, int reven
 static void accept_metrics_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 static void accept_nagios_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 static void accept_console_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
+static void accept_clustering_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 static void accept_management_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 struct accept_io;
 static void http_child_serve(struct ev_loop* loop, int client_fd, struct accept_io* ai,
@@ -157,6 +158,11 @@ static int console_fds_length = -1;
 static struct accept_io io_management[MAX_FDS];
 static int* management_fds = NULL;
 static int management_fds_length = -1;
+static struct ev_io io_clustering[MAX_FDS];
+static int* clustering_fds = NULL;
+static int clustering_fds_length = 0;
+static SSL_CTX* clustering_context = NULL;
+static pid_t clustering_workers[CLUSTERING_MAX_PEERS];
 
 static void
 start_mgt(void)
@@ -284,6 +290,143 @@ shutdown_management(bool remove __attribute__((unused)))
       pgmoneta_disconnect(io_management[i].socket);
       errno = 0;
    }
+}
+
+static void
+clustering_worker_exited(pid_t pid)
+{
+   for (int i = 0; i < CLUSTERING_MAX_PEERS; i++)
+   {
+      if (clustering_workers[i] == pid)
+      {
+         clustering_workers[i] = 0;
+         return;
+      }
+   }
+}
+
+static void
+shutdown_clustering(void)
+{
+   for (int i = 0; i < clustering_fds_length; i++)
+   {
+      ev_io_stop(main_loop, &io_clustering[i]);
+      pgmoneta_disconnect(clustering_fds[i]);
+   }
+   clustering_fds_length = 0;
+}
+
+static void
+stop_clustering_workers(void)
+{
+   for (int i = 0; i < CLUSTERING_MAX_PEERS; i++)
+   {
+      pid_t pid = clustering_workers[i];
+      if (pid > 0 && waitpid(pid, NULL, WNOHANG) == 0)
+      {
+         kill(pid, SIGTERM);
+      }
+   }
+}
+
+static int
+start_clustering(struct main_configuration* config)
+{
+   int count = 0;
+
+   if (pgmoneta_clustering_context(config, &clustering_context))
+   {
+      pgmoneta_log_error("Could not load backup distribution TLS credentials");
+      return 1;
+   }
+
+   if (pgmoneta_bind(config->host, config->cluster.port, &clustering_fds, &count))
+   {
+      pgmoneta_log_error("Could not bind backup distribution listener");
+      return 1;
+   }
+
+   if (count > MAX_FDS)
+   {
+      for (int i = 0; i < count; i++)
+      {
+         pgmoneta_disconnect(clustering_fds[i]);
+      }
+      return 1;
+   }
+
+   for (int i = 0; i < count; i++)
+   {
+      int flags = fcntl(clustering_fds[i], F_GETFL, 0);
+      if (flags < 0 || fcntl(clustering_fds[i], F_SETFL, flags | O_NONBLOCK) < 0)
+      {
+         for (int j = 0; j < count; j++)
+         {
+            pgmoneta_disconnect(clustering_fds[j]);
+         }
+         return 1;
+      }
+   }
+
+   clustering_fds_length = count;
+   for (int i = 0; i < count; i++)
+   {
+      ev_io_init(&io_clustering[i], accept_clustering_cb, clustering_fds[i], EV_READ);
+      ev_io_start(main_loop, &io_clustering[i]);
+   }
+   return 0;
+}
+
+static void
+accept_clustering_cb(struct ev_loop* loop, struct ev_io* watcher, int revents)
+{
+   int fd;
+   int slot = -1;
+   pid_t pid;
+
+   if ((revents & EV_ERROR) != 0)
+   {
+      return;
+   }
+   fd = accept(watcher->fd, NULL, NULL);
+   if (fd < 0)
+   {
+      return;
+   }
+
+   for (int i = 0; i < CLUSTERING_MAX_PEERS; i++)
+   {
+      if (clustering_workers[i] == 0)
+      {
+         slot = i;
+         break;
+      }
+   }
+
+   if (slot >= 0)
+   {
+      pid = fork();
+      if (pid == 0)
+      {
+         int status;
+
+         ev_loop_fork(loop);
+         shutdown_ports(false);
+         signal(SIGTERM, SIG_DFL);
+         signal(SIGINT, SIG_DFL);
+         signal(SIGPIPE, SIG_IGN);
+         status = pgmoneta_clustering_serve(clustering_context, fd);
+         SSL_CTX_free(clustering_context);
+         pgmoneta_disconnect(fd);
+         _exit(status);
+      }
+      if (pid > 0)
+      {
+         clustering_workers[slot] = pid;
+      }
+   }
+
+   pgmoneta_disconnect(fd);
 }
 
 static void
@@ -900,6 +1043,11 @@ main(int argc, char** argv)
       management_started = true;
    }
 
+   if (config->cluster.port > 0 && start_clustering(config))
+   {
+      goto error;
+   }
+
    if (config->console > 0)
    {
       /* Bind console socket */
@@ -1033,6 +1181,10 @@ main(int argc, char** argv)
    sd_notify(0, "STOPPING=1");
 #endif
 
+   stop_clustering_workers();
+   shutdown_clustering();
+   SSL_CTX_free(clustering_context);
+   free(clustering_fds);
    shutdown_management(true);
    shutdown_metrics();
    shutdown_nagios();
@@ -1071,6 +1223,11 @@ error:
       remove_pidfile();
       pid_file_created = false;
    }
+
+   stop_clustering_workers();
+   shutdown_clustering();
+   SSL_CTX_free(clustering_context);
+   free(clustering_fds);
 
    if (mgt_started)
    {
@@ -2606,9 +2763,11 @@ accept_management_cb(struct ev_loop* loop, struct ev_io* watcher, int revents)
 static void
 sigchld_cb(struct ev_loop* loop __attribute__((unused)), ev_signal* w __attribute__((unused)), int revents __attribute__((unused)))
 {
-   while (waitpid(-1, NULL, WNOHANG) > 0)
+   pid_t pid;
+
+   while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
    {
-      ;
+      clustering_worker_exited(pid);
    }
 }
 
@@ -2624,6 +2783,7 @@ child_cb(struct ev_loop* loop __attribute__((unused)), struct ev_child* w, int r
 
    config = (struct main_configuration*)shmem;
 
+   clustering_worker_exited(pid);
    pgmoneta_job_owner_exited(pid);
 
    for (int i = 0; i < config->common.number_of_servers; i++)
@@ -3556,6 +3716,8 @@ shutdown_ports(bool remove)
    struct main_configuration* config;
 
    config = (struct main_configuration*)shmem;
+
+   shutdown_clustering();
 
    shutdown_mgt(remove);
 

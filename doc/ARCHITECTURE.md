@@ -109,9 +109,31 @@ The remote management functionality uses the same protocol as the standard manag
 
 However, before the management packet is sent the client has to authenticate using SCRAM-SHA-256 using the
 same message format that PostgreSQL uses, e.g. StartupMessage, AuthenticationSASL, AuthenticationSASLContinue,
-AuthenticationSASLFinal and AuthenticationOk. The SSLRequest message is supported.
+AuthenticationSASLFinal and AuthenticationOk. A client can request TLS using SSLRequest when TLS is enabled.
+The ordinary startup sequence can authenticate over plaintext.
 
 The remote management interface is defined in [remote.h](../src/include/remote.h) ([remote.c](../src/libpgmoneta/remote.c)).
+
+## Backup distribution protocol
+
+The backup distribution listener uses the daemon's configured `host` and the separate
+`cluster_port`. A worker authenticates the client certificate against `cluster_ca_file`
+and checks its DNS Subject Alternative Name against the configured peers before reading
+a request. The listener serves one request per connection and uses a ten-second
+deadline across the TLS handshake and request I/O. At most sixteen workers operate
+concurrently.
+
+The v1 frame begins with four ASCII bytes `PGMC`, a two-byte protocol version, a
+one-byte command, a one-byte message kind, and a four-byte payload size. Integers
+are in network byte order. Message kind 1 carries requests, kind 2 carries
+responses. Requests carry at most
+1,024 bytes. Individual response payloads and data frames carry at most 65,536
+bytes. The JSON error response has an `Error` string. Invalid framing closes the
+connection.
+
+| Command | Request JSON | Successful response |
+| :------ | :----------- | :------------------ |
+| 1 | Empty object | Node `Id` and `Servers` array of enabled local server names |
 
 ## libev usage
 

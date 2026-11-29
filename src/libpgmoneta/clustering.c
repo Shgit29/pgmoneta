@@ -28,14 +28,22 @@
 
 /* pgmoneta */
 #include <clustering.h>
+#include <json.h>
 #include <pgmoneta.h>
+#include <utils.h>
 
 /* system */
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 
 static bool
 dns_character(char character)
@@ -167,6 +175,18 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
    return 0;
 }
 
+#define CLUSTER_CERTIFICATE_FLAGS (X509_CHECK_FLAG_NO_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT)
+#define CLUSTER_HEADER_SIZE       12
+#define CLUSTER_MAX_PAYLOAD       65536
+#define CLUSTER_PROTOCOL_VERSION  1
+#define CLUSTER_GET_SERVERS       1
+#define CLUSTER_MAX_REQUEST       1024
+#define CLUSTER_REQUEST           1
+#define CLUSTER_RESPONSE          2
+#define CLUSTER_TIMEOUT_MS        10000
+
+static const unsigned char cluster_magic[4] = {'P', 'G', 'M', 'C'};
+
 int
 pgmoneta_clustering_validate(struct main_configuration* config)
 {
@@ -219,4 +239,291 @@ pgmoneta_clustering_validate(struct main_configuration* config)
    }
 
    return 0;
+}
+
+int
+pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context)
+{
+   SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+   *context = NULL;
+
+   if (ctx == NULL ||
+       SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
+       SSL_CTX_load_verify_locations(ctx, config->cluster_ca_file, NULL) != 1 ||
+       SSL_CTX_use_certificate_chain_file(ctx, config->tls_cert_file) != 1 ||
+       SSL_CTX_use_PrivateKey_file(ctx, config->tls_key_file, SSL_FILETYPE_PEM) != 1 ||
+       SSL_CTX_check_private_key(ctx) != 1 ||
+       X509_check_host(SSL_CTX_get0_certificate(ctx), config->cluster.identity, 0, CLUSTER_CERTIFICATE_FLAGS, NULL) != 1)
+   {
+      SSL_CTX_free(ctx);
+      return 1;
+   }
+
+   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+   SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+   SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+   *context = ctx;
+   return 0;
+}
+
+static bool
+authorized_peer(SSL* session, struct clustering_configuration* cluster)
+{
+   X509* certificate = SSL_get_peer_certificate(session);
+   int matches = 0;
+
+   if (certificate == NULL || SSL_get_verify_result(session) != X509_V_OK)
+   {
+      X509_free(certificate);
+      return false;
+   }
+
+   for (int i = 0; i < cluster->number_of_peers; i++)
+   {
+      if (X509_check_host(certificate, cluster->peers[i].identity, 0, CLUSTER_CERTIFICATE_FLAGS, NULL) == 1)
+      {
+         matches++;
+      }
+   }
+   X509_free(certificate);
+   return matches == 1;
+}
+
+static int64_t
+monotonic_milliseconds(void)
+{
+   struct timespec now;
+   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+   {
+      return -1;
+   }
+   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int
+wait_for_tls(SSL* session, int status, int64_t deadline)
+{
+   int error = SSL_get_error(session, status);
+   struct pollfd descriptor = {.fd = SSL_get_fd(session)};
+   int64_t now;
+   int result;
+
+   if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+   {
+      return 1;
+   }
+
+   descriptor.events = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+   do
+   {
+      now = monotonic_milliseconds();
+      if (now < 0 || now >= deadline)
+      {
+         return 1;
+      }
+      result = poll(&descriptor, 1, (int)(deadline - now));
+   }
+   while (result < 0 && errno == EINTR);
+
+   return result > 0 ? 0 : 1;
+}
+
+static int
+handshake(SSL* session, int64_t deadline)
+{
+   SSL_set_accept_state(session);
+
+   for (;;)
+   {
+      int status;
+      int64_t now = monotonic_milliseconds();
+
+      if (now < 0 || now >= deadline)
+      {
+         return 1;
+      }
+      ERR_clear_error();
+      status = SSL_do_handshake(session);
+      if (status == 1)
+      {
+         return 0;
+      }
+      if (wait_for_tls(session, status, deadline))
+      {
+         return 1;
+      }
+   }
+}
+
+static int
+transfer(SSL* session, bool write, char* buffer, size_t size, int64_t deadline)
+{
+   size_t offset = 0;
+   while (offset < size)
+   {
+      size_t count = 0;
+      int64_t now = monotonic_milliseconds();
+      int status;
+
+      if (now < 0 || now >= deadline)
+      {
+         return 1;
+      }
+
+      ERR_clear_error();
+      if (write)
+      {
+         status = SSL_write_ex(session, buffer + offset, size - offset, &count);
+      }
+      else
+      {
+         status = SSL_read_ex(session, buffer + offset, size - offset, &count);
+      }
+      if (status == 1)
+      {
+         offset += count;
+      }
+      else if (wait_for_tls(session, status, deadline))
+      {
+         return 1;
+      }
+   }
+   return 0;
+}
+
+static int
+make_inventory(struct json** response, struct json** items)
+{
+   if (pgmoneta_json_create(response) || pgmoneta_json_create(items) ||
+       pgmoneta_deque_create(false, (struct deque**)&(*items)->elements))
+   {
+      return 1;
+   }
+   (*items)->type = JSONArray;
+   return 0;
+}
+
+static char*
+server_inventory(struct main_configuration* config)
+{
+   struct json* response = NULL;
+   struct json* servers = NULL;
+   char* result = NULL;
+
+   if (make_inventory(&response, &servers) ||
+       pgmoneta_json_put(response, "Id", (uintptr_t)config->cluster.identity, ValueString))
+   {
+      goto done;
+   }
+
+   for (int i = 0; i < config->common.number_of_servers; i++)
+   {
+      struct server* server = &config->common.servers[i];
+      if (server->cluster_enabled && pgmoneta_json_append(servers, (uintptr_t)server->name, ValueString))
+      {
+         goto done;
+      }
+   }
+
+   if (pgmoneta_json_put(response, "Servers", (uintptr_t)servers, ValueJSON))
+   {
+      goto done;
+   }
+   servers = NULL;
+   result = pgmoneta_json_to_string(response, FORMAT_JSON, NULL, 0);
+
+done:
+   pgmoneta_json_destroy(servers);
+   pgmoneta_json_destroy(response);
+   return result;
+}
+
+int
+pgmoneta_clustering_serve(SSL_CTX* context, int fd)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+   char header[CLUSTER_HEADER_SIZE];
+   char request[CLUSTER_MAX_REQUEST + 1];
+   char* response = NULL;
+   char* payload = NULL;
+   SSL* session = NULL;
+   int64_t deadline = monotonic_milliseconds();
+   int flags;
+   int result = 1;
+   size_t size;
+
+   if (deadline < 0)
+   {
+      return 1;
+   }
+   deadline += CLUSTER_TIMEOUT_MS;
+   flags = fcntl(fd, F_GETFL, 0);
+   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+   {
+      goto done;
+   }
+
+   session = SSL_new(context);
+   if (session == NULL || SSL_set_fd(session, fd) != 1)
+   {
+      goto done;
+   }
+
+   if (handshake(session, deadline) ||
+       !authorized_peer(session, &config->cluster) ||
+       transfer(session, false, header, sizeof(header), deadline) ||
+       memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
+       header[7] != CLUSTER_REQUEST)
+   {
+      goto done;
+   }
+
+   size = pgmoneta_read_uint32(header + 8);
+   if (size > CLUSTER_MAX_REQUEST)
+   {
+      goto done;
+   }
+   if (pgmoneta_read_uint16(header + 4) != CLUSTER_PROTOCOL_VERSION)
+   {
+      payload = "{\"Error\":\"Unsupported clustering protocol version\"}";
+   }
+   else if (header[6] != CLUSTER_GET_SERVERS)
+   {
+      payload = "{\"Error\":\"Unknown clustering command\"}";
+   }
+   else if (size == 0 || transfer(session, false, request, size, deadline) ||
+            memchr(request, '\0', size) != NULL)
+   {
+      payload = "{\"Error\":\"Invalid clustering request\"}";
+   }
+   else if (size == 2 && memcmp(request, "{}", 2) == 0)
+   {
+      response = server_inventory(config);
+      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering servers\"}";
+   }
+   else
+   {
+      payload = "{\"Error\":\"Invalid clustering request\"}";
+   }
+
+   size = strlen(payload);
+   if (size > CLUSTER_MAX_PAYLOAD)
+   {
+      payload = "{\"Error\":\"Clustering response exceeds the size limit\"}";
+      size = strlen(payload);
+   }
+   pgmoneta_write_uint16(header + 4, CLUSTER_PROTOCOL_VERSION);
+   header[7] = CLUSTER_RESPONSE;
+   pgmoneta_write_uint32(header + 8, (uint32_t)size);
+   if (!transfer(session, true, header, sizeof(header), deadline) &&
+       !transfer(session, true, payload, size, deadline))
+   {
+      SSL_shutdown(session);
+      result = 0;
+   }
+
+done:
+   free(response);
+   SSL_free(session);
+   return result;
 }
