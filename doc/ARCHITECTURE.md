@@ -136,6 +136,11 @@ connection.
 | Command | Request JSON | Successful response |
 | :------ | :----------- | :------------------ |
 | 1 | Empty object | Node `Id` and `Servers` array of enabled local server names |
+| 2 | `Server` | `Server` and `Backups` array with `Label`, `Parent`, `Type`, `Compression` and `Encryption` |
+
+The backup inventory includes valid backups with a local `backup.sha512` and without
+an incomplete marker. Scans fail when the repository cannot be read or when
+the inventory exceeds 256 entries.
 
 ## libev usage
 

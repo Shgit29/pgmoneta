@@ -358,7 +358,7 @@ as a DNS Subject Alternative Name. Set one `cluster_peer` entry per allowed
 peer using `name@host:port` or `name@[IPv6]:port`. The peer name identifies its
 certificate independently of the connection address.
 
-Set `cluster_enabled = on` in each server section whose local server name should be advertised to peers. It defaults to off. Restart the
+Set `cluster_enabled = on` in each server section whose local backup inventory should be available to peers. It defaults to off. Restart the
 daemon after changing these settings.
 
 ## Configuration Directory

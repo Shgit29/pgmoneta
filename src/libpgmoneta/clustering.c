@@ -27,7 +27,10 @@
  */
 
 /* pgmoneta */
+#include <art.h>
+#include <backup.h>
 #include <clustering.h>
+#include <info.h>
 #include <logging.h>
 #include <json.h>
 #include <pgmoneta.h>
@@ -35,6 +38,7 @@
 
 /* system */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -46,6 +50,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -184,7 +189,10 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
 #define CLUSTER_MAX_PAYLOAD       65536
 #define CLUSTER_PROTOCOL_VERSION  1
 #define CLUSTER_GET_SERVERS       1
+#define CLUSTER_GET_BACKUPS       2
 #define CLUSTER_MAX_REQUEST       1024
+#define CLUSTER_MAX_BACKUPS       256
+#define CLUSTER_LABEL_LENGTH      14
 #define CLUSTER_REQUEST           1
 #define CLUSTER_RESPONSE          2
 #define CLUSTER_TIMEOUT_MS        10000
@@ -455,6 +463,254 @@ done:
    return result;
 }
 
+static bool
+valid_label(const char* label)
+{
+   return strlen(label) == CLUSTER_LABEL_LENGTH && strspn(label, "0123456789") == CLUSTER_LABEL_LENGTH;
+}
+
+static int
+find_enabled_server(struct main_configuration* config, char* name)
+{
+   for (int i = 0; i < config->common.number_of_servers; i++)
+   {
+      struct server* server = &config->common.servers[i];
+      if (server->cluster_enabled && strcmp(server->name, name) == 0)
+      {
+         return i;
+      }
+   }
+   return -1;
+}
+
+static int
+load_inventory_item(int directory, char* root, char* label, struct backup** backup)
+{
+   char relative[CLUSTER_LABEL_LENGTH + sizeof("/backup.sha512")];
+   char marker[CLUSTER_LABEL_LENGTH + sizeof(BACKUP_INCOMPLETE_SUFFIX)];
+   char* info_path = NULL;
+   struct stat details;
+   int status = 1;
+
+   *backup = NULL;
+
+   if (fstatat(directory, label, &details, AT_SYMLINK_NOFOLLOW) != 0)
+   {
+      return 1;
+   }
+   if (!S_ISDIR(details.st_mode))
+   {
+      return 0;
+   }
+
+   snprintf(marker, sizeof(marker), "%s%s", label, BACKUP_INCOMPLETE_SUFFIX);
+   if (fstatat(directory, marker, &details, AT_SYMLINK_NOFOLLOW) == 0)
+   {
+      return 0;
+   }
+   if (errno != ENOENT)
+   {
+      return 1;
+   }
+
+   snprintf(relative, sizeof(relative), "%s/backup.info", label);
+   if (fstatat(directory, relative, &details, AT_SYMLINK_NOFOLLOW) != 0)
+   {
+      return errno == ENOENT ? 0 : 1;
+   }
+   if (!S_ISREG(details.st_mode))
+   {
+      return 1;
+   }
+
+   info_path = pgmoneta_format_and_append(NULL, "%s%s", root, relative);
+   if (info_path == NULL || pgmoneta_load_info_file(info_path, backup))
+   {
+      goto done;
+   }
+
+   if ((*backup)->valid != VALID_TRUE)
+   {
+      free(*backup);
+      *backup = NULL;
+      status = 0;
+      goto done;
+   }
+   if (strcmp((*backup)->label, label) != 0 ||
+       ((*backup)->type != TYPE_FULL &&
+        ((*backup)->type != TYPE_INCREMENTAL || !valid_label((*backup)->parent_label))))
+   {
+      goto done;
+   }
+
+   snprintf(relative, sizeof(relative), "%s/backup.sha512", label);
+   if (fstatat(directory, relative, &details, AT_SYMLINK_NOFOLLOW) != 0)
+   {
+      if (errno == ENOENT)
+      {
+         free(*backup);
+         *backup = NULL;
+         status = 0;
+      }
+      goto done;
+   }
+   if (S_ISREG(details.st_mode))
+   {
+      status = 0;
+   }
+
+done:
+   free(info_path);
+   if (status != 0)
+   {
+      free(*backup);
+      *backup = NULL;
+   }
+   return status;
+}
+
+static int
+append_backup(struct json* backups, struct backup* backup)
+{
+   struct json* item = NULL;
+   if (pgmoneta_json_create(&item) ||
+       pgmoneta_json_put(item, "Label", (uintptr_t)backup->label, ValueString) ||
+       pgmoneta_json_put(item, "Parent", (uintptr_t)backup->parent_label, ValueString) ||
+       pgmoneta_json_put(item, "Type", (uintptr_t)backup->type, ValueInt32) ||
+       pgmoneta_json_put(item, "Compression", (uintptr_t)backup->compression, ValueInt32) ||
+       pgmoneta_json_put(item, "Encryption", (uintptr_t)backup->encryption, ValueInt32) ||
+       pgmoneta_json_append(backups, (uintptr_t)item, ValueJSON))
+   {
+      pgmoneta_json_destroy(item);
+      return 1;
+   }
+   return 0;
+}
+
+static char*
+backup_inventory(struct main_configuration* config, char* request)
+{
+   const char* error = "{\"Error\":\"Invalid clustering request\"}";
+   struct json* input = NULL;
+   struct json* response = NULL;
+   struct json* items = NULL;
+   struct dirent* entry;
+   DIR* directory = NULL;
+   char* root = NULL;
+   char* name = NULL;
+   char* result = NULL;
+   enum value_type type;
+   bool active = false;
+   bool locked = false;
+   int server = -1;
+   size_t count = 0;
+
+   if (pgmoneta_json_parse_string(request, &input) || (input->type != JSONItem || ((struct art*)input->elements)->size != 1))
+   {
+      goto done;
+   }
+   name = (char*)pgmoneta_json_get_typed(input, "Server", &type);
+   if (type != ValueString || name == NULL || *name == '\0')
+   {
+      goto done;
+   }
+
+   server = find_enabled_server(config, name);
+   if (server < 0)
+   {
+      error = "{\"Error\":\"Unknown or disabled clustering server\"}";
+      goto done;
+   }
+   if (!atomic_compare_exchange_strong(&config->common.servers[server].repository, &active, true))
+   {
+      error = "{\"Error\":\"Clustering repository is busy\"}";
+      goto done;
+   }
+   locked = true;
+   config->common.servers[server].repository_pid = getpid();
+
+   error = "{\"Error\":\"Could not scan clustering repository\"}";
+   root = pgmoneta_get_server_backup(server);
+   if (root == NULL || (directory = opendir(root)) == NULL || make_inventory(&response, &items))
+   {
+      goto done;
+   }
+
+   for (;;)
+   {
+      struct backup* backup = NULL;
+
+      errno = 0;
+      entry = readdir(directory);
+      if (entry == NULL)
+      {
+         if (errno != 0)
+         {
+            goto done;
+         }
+         break;
+      }
+      if (!valid_label(entry->d_name))
+      {
+         continue;
+      }
+      if (load_inventory_item(dirfd(directory), root, entry->d_name, &backup))
+      {
+         goto done;
+      }
+      if (backup == NULL)
+      {
+         continue;
+      }
+
+      if (count == CLUSTER_MAX_BACKUPS)
+      {
+         error = "{\"Error\":\"Clustering inventory exceeds the backup limit\"}";
+         free(backup);
+         goto done;
+      }
+      if (append_backup(items, backup))
+      {
+         free(backup);
+         goto done;
+      }
+      free(backup);
+      count++;
+   }
+
+   if (pgmoneta_json_put(response, "Server", (uintptr_t)name, ValueString) ||
+       pgmoneta_json_put(response, "Backups", (uintptr_t)items, ValueJSON))
+   {
+      goto done;
+   }
+   items = NULL;
+   result = pgmoneta_json_to_string(response, FORMAT_JSON, NULL, 0);
+
+done:
+   if (directory != NULL)
+   {
+      closedir(directory);
+   }
+   if (locked)
+   {
+      config->common.servers[server].repository_pid = 0;
+      atomic_store(&config->common.servers[server].repository, false);
+   }
+   free(root);
+   pgmoneta_json_destroy(input);
+   pgmoneta_json_destroy(items);
+   pgmoneta_json_destroy(response);
+   return result != NULL ? result : strdup(error);
+}
+
+static char*
+get_string(struct json* input, char* key)
+{
+   enum value_type type;
+   char* result = (char*)pgmoneta_json_get_typed(input, key, &type);
+   return type == ValueString && result != NULL && *result != '\0' ? result : NULL;
+}
+
 int
 pgmoneta_clustering_serve(SSL_CTX* context, int fd)
 {
@@ -504,7 +760,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    {
       payload = "{\"Error\":\"Unsupported clustering protocol version\"}";
    }
-   else if (header[6] != CLUSTER_GET_SERVERS)
+   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS)
    {
       payload = "{\"Error\":\"Unknown clustering command\"}";
    }
@@ -512,6 +768,12 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
             memchr(request, '\0', size) != NULL)
    {
       payload = "{\"Error\":\"Invalid clustering request\"}";
+   }
+   else if (header[6] == CLUSTER_GET_BACKUPS)
+   {
+      request[size] = '\0';
+      response = backup_inventory(config, request);
+      payload = response != NULL ? response : "{\"Error\":\"Could not list clustering backups\"}";
    }
    else if (size == 2 && memcmp(request, "{}", 2) == 0)
    {
@@ -543,14 +805,6 @@ done:
    free(response);
    SSL_free(session);
    return result;
-}
-
-static char*
-get_string(struct json* input, char* key)
-{
-   enum value_type type;
-   char* result = (char*)pgmoneta_json_get_typed(input, key, &type);
-   return type == ValueString && result != NULL && *result != '\0' ? result : NULL;
 }
 
 struct advertised_scope
