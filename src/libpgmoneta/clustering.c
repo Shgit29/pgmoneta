@@ -28,6 +28,7 @@
 
 /* pgmoneta */
 #include <clustering.h>
+#include <logging.h>
 #include <json.h>
 #include <pgmoneta.h>
 #include <utils.h>
@@ -36,6 +37,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
@@ -43,7 +45,9 @@
 #include <stddef.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 static bool
 dns_character(char character)
@@ -241,10 +245,10 @@ pgmoneta_clustering_validate(struct main_configuration* config)
    return 0;
 }
 
-int
-pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context)
+static int
+create_tls_context(struct main_configuration* config, bool incoming, SSL_CTX** context)
 {
-   SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+   SSL_CTX* ctx = SSL_CTX_new(incoming ? TLS_server_method() : TLS_client_method());
    *context = NULL;
 
    if (ctx == NULL ||
@@ -259,11 +263,17 @@ pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context
       return 1;
    }
 
-   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+   SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (incoming ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
    *context = ctx;
    return 0;
+}
+
+int
+pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context)
+{
+   return create_tls_context(config, true, context);
 }
 
 static bool
@@ -329,9 +339,16 @@ wait_for_tls(SSL* session, int status, int64_t deadline)
 }
 
 static int
-handshake(SSL* session, int64_t deadline)
+handshake(SSL* session, bool incoming, int64_t deadline)
 {
-   SSL_set_accept_state(session);
+   if (incoming)
+   {
+      SSL_set_accept_state(session);
+   }
+   else
+   {
+      SSL_set_connect_state(session);
+   }
 
    for (;;)
    {
@@ -469,7 +486,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
       goto done;
    }
 
-   if (handshake(session, deadline) ||
+   if (handshake(session, true, deadline) ||
        !authorized_peer(session, &config->cluster) ||
        transfer(session, false, header, sizeof(header), deadline) ||
        memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
@@ -526,4 +543,256 @@ done:
    free(response);
    SSL_free(session);
    return result;
+}
+
+static char*
+get_string(struct json* input, char* key)
+{
+   enum value_type type;
+   char* result = (char*)pgmoneta_json_get_typed(input, key, &type);
+   return type == ValueString && result != NULL && *result != '\0' ? result : NULL;
+}
+
+struct advertised_scope
+{
+   const char* owner;
+   char name[MISC_LENGTH];
+};
+
+static int
+connect_peer(struct clustering_peer* peer, int64_t deadline)
+{
+   struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+   struct addrinfo* addresses = NULL;
+   char service[6];
+   int fd = -1;
+
+   snprintf(service, sizeof(service), "%u", peer->port);
+   if (getaddrinfo(peer->host, service, &hints, &addresses) != 0)
+   {
+      return -1;
+   }
+
+   for (struct addrinfo* address = addresses; address != NULL; address = address->ai_next)
+   {
+      int flags;
+      int64_t now = monotonic_milliseconds();
+
+      if (now < 0 || now >= deadline)
+      {
+         break;
+      }
+      fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+      if (fd < 0)
+      {
+         continue;
+      }
+
+      flags = fcntl(fd, F_GETFL, 0);
+      if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
+      {
+         int status = connect(fd, address->ai_addr, address->ai_addrlen);
+         if (status == 0)
+         {
+            break;
+         }
+         if (errno == EINPROGRESS)
+         {
+            struct pollfd descriptor = {.fd = fd, .events = POLLOUT};
+            int error;
+            socklen_t length = sizeof(error);
+
+            if (poll(&descriptor, 1, (int)(deadline - now)) > 0 &&
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0)
+            {
+               break;
+            }
+         }
+      }
+      close(fd);
+      fd = -1;
+   }
+   freeaddrinfo(addresses);
+   return fd;
+}
+
+static int
+read_peer_scopes(SSL_CTX* context, struct clustering_peer* peer, struct advertised_scope* scopes, size_t* count)
+{
+   char header[CLUSTER_HEADER_SIZE] = {'P', 'G', 'M', 'C', 0, CLUSTER_PROTOCOL_VERSION, CLUSTER_GET_SERVERS, CLUSTER_REQUEST};
+   char request[] = "{}";
+   char* payload = NULL;
+   SSL* session = NULL;
+   struct json* response = NULL;
+   struct json* servers;
+   struct json_iterator* iterator = NULL;
+   enum value_type type;
+   int64_t deadline = monotonic_milliseconds();
+   uint32_t size;
+   size_t received = 0;
+   char* identity;
+   int fd = -1;
+   int status = 1;
+
+   *count = 0;
+   if (deadline < 0)
+   {
+      goto done;
+   }
+   deadline += CLUSTER_TIMEOUT_MS;
+   fd = connect_peer(peer, deadline);
+   if (fd < 0)
+   {
+      goto done;
+   }
+   session = SSL_new(context);
+   if (session == NULL || SSL_set_fd(session, fd) != 1)
+   {
+      goto done;
+   }
+   SSL_set_hostflags(session, CLUSTER_CERTIFICATE_FLAGS);
+   if (SSL_set1_host(session, peer->identity) != 1 ||
+       SSL_set_tlsext_host_name(session, peer->identity) != 1 ||
+       handshake(session, false, deadline) || SSL_get_verify_result(session) != X509_V_OK)
+   {
+      goto done;
+   }
+
+   pgmoneta_write_uint32(header + 8, sizeof(request) - 1);
+   if (transfer(session, true, header, sizeof(header), deadline) ||
+       transfer(session, true, request, sizeof(request) - 1, deadline) ||
+       transfer(session, false, header, sizeof(header), deadline) ||
+       memcmp(header, cluster_magic, sizeof(cluster_magic)) != 0 ||
+       pgmoneta_read_uint16(header + 4) != CLUSTER_PROTOCOL_VERSION ||
+       header[6] != CLUSTER_GET_SERVERS || header[7] != CLUSTER_RESPONSE)
+   {
+      goto done;
+   }
+
+   size = pgmoneta_read_uint32(header + 8);
+   if (size == 0 || size > CLUSTER_MAX_PAYLOAD)
+   {
+      goto done;
+   }
+   payload = malloc(size + 1);
+   if (payload == NULL || transfer(session, false, payload, size, deadline) ||
+       memchr(payload, '\0', size) != NULL)
+   {
+      goto done;
+   }
+   payload[size] = '\0';
+   if (pgmoneta_json_parse_string(payload, &response) || response->type != JSONItem ||
+       pgmoneta_json_contains_key(response, "Error"))
+   {
+      goto done;
+   }
+   identity = get_string(response, "Id");
+   servers = (struct json*)pgmoneta_json_get_typed(response, "Servers", &type);
+   if (identity == NULL || strcasecmp(identity, peer->identity) != 0 || type != ValueJSON ||
+       servers == NULL || (servers->type != JSONArray && servers->type != JSONUnknown))
+   {
+      goto done;
+   }
+   if (servers->type == JSONArray)
+   {
+      if (pgmoneta_json_iterator_create(servers, &iterator))
+      {
+         goto done;
+      }
+
+      while (pgmoneta_json_iterator_next(iterator))
+      {
+         const char* name;
+         size_t length;
+         if (received == NUMBER_OF_SERVERS || iterator->value->type != ValueString)
+         {
+            goto done;
+         }
+         name = (const char*)pgmoneta_value_data(iterator->value);
+         length = strlen(name);
+         if (length == 0 || length >= sizeof(scopes[received].name) ||
+             strchr(name, '/') != NULL || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+         {
+            goto done;
+         }
+         scopes[received].owner = peer->identity;
+         memcpy(scopes[received].name, name, length + 1);
+         received++;
+      }
+   }
+   *count = received;
+   status = 0;
+
+done:
+   pgmoneta_json_iterator_destroy(iterator);
+   pgmoneta_json_destroy(response);
+   free(payload);
+   SSL_free(session);
+   if (fd >= 0)
+   {
+      close(fd);
+   }
+   return status;
+}
+
+int
+pgmoneta_clustering_discover(void)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+   struct advertised_scope* scopes = NULL;
+   SSL_CTX* context = NULL;
+   size_t count = 0;
+   bool failure = false;
+
+   if (create_tls_context(config, false, &context))
+   {
+      return 1;
+   }
+
+   scopes = calloc((CLUSTERING_MAX_PEERS + 1) * NUMBER_OF_SERVERS, sizeof(struct advertised_scope));
+   if (scopes == NULL)
+   {
+      SSL_CTX_free(context);
+      return 1;
+   }
+   for (int i = 0; i < config->common.number_of_servers; i++)
+   {
+      struct server* server = &config->common.servers[i];
+      if (server->cluster_enabled)
+      {
+         scopes[count].owner = config->cluster.identity;
+         memcpy(scopes[count].name, server->name, sizeof(scopes[count].name));
+         count++;
+      }
+   }
+
+   for (int i = 0; i < config->cluster.number_of_peers; i++)
+   {
+      struct clustering_peer* peer = &config->cluster.peers[i];
+      size_t discovered;
+      if (read_peer_scopes(context, peer, scopes + count, &discovered))
+      {
+         pgmoneta_log_debug("Could not discover server scopes from cluster peer %s", peer->identity);
+         failure = true;
+         continue;
+      }
+      pgmoneta_log_debug("Cluster peer %s advertises %zu server scopes", peer->identity, discovered);
+      count += discovered;
+   }
+   for (size_t i = 0; i < count; i++)
+   {
+      for (size_t j = 0; j < i; j++)
+      {
+         if (strcmp(scopes[i].name, scopes[j].name) == 0)
+         {
+            pgmoneta_log_warn("Conflicting advertisements for server %s from %s and %s",
+                              scopes[i].name, scopes[i].owner, scopes[j].owner);
+            failure = true;
+            break;
+         }
+      }
+   }
+   free(scopes);
+   SSL_CTX_free(context);
+   return failure ? 1 : 0;
 }

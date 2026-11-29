@@ -97,6 +97,7 @@ static void accept_metrics_cb(struct ev_loop* loop, struct ev_io* watcher, int r
 static void accept_nagios_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 static void accept_console_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 static void accept_clustering_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
+static void discover_clustering_cb(struct ev_loop* loop, ev_timer* watcher, int revents);
 static void accept_management_cb(struct ev_loop* loop, struct ev_io* watcher, int revents);
 struct accept_io;
 static void http_child_serve(struct ev_loop* loop, int client_fd, struct accept_io* ai,
@@ -163,6 +164,9 @@ static int* clustering_fds = NULL;
 static int clustering_fds_length = 0;
 static SSL_CTX* clustering_context = NULL;
 static pid_t clustering_workers[CLUSTERING_MAX_PEERS];
+static pid_t clustering_discovery = 0;
+static ev_timer clustering_timer;
+static int clustering_backoff = 5;
 
 static void
 start_mgt(void)
@@ -293,8 +297,33 @@ shutdown_management(bool remove __attribute__((unused)))
 }
 
 static void
-clustering_worker_exited(pid_t pid)
+schedule_clustering(bool success)
 {
+   int delay = 30;
+
+   if (success)
+   {
+      clustering_backoff = 5;
+   }
+   else
+   {
+      delay = clustering_backoff;
+      clustering_backoff = MIN(clustering_backoff * 2, 300);
+   }
+   ev_timer_set(&clustering_timer, delay, 0);
+   ev_timer_start(main_loop, &clustering_timer);
+}
+
+static void
+clustering_worker_exited(pid_t pid, int status)
+{
+   if (clustering_discovery == pid)
+   {
+      clustering_discovery = 0;
+      schedule_clustering(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      return;
+   }
+
    for (int i = 0; i < CLUSTERING_MAX_PEERS; i++)
    {
       if (clustering_workers[i] == pid)
@@ -306,8 +335,39 @@ clustering_worker_exited(pid_t pid)
 }
 
 static void
+discover_clustering_cb(struct ev_loop* loop, ev_timer* watcher __attribute__((unused)),
+                       int revents __attribute__((unused)))
+{
+   pid_t pid = fork();
+
+   if (pid < 0)
+   {
+      schedule_clustering(false);
+   }
+   else if (pid == 0)
+   {
+      ev_loop_fork(loop);
+      shutdown_ports(false);
+      signal(SIGTERM, SIG_DFL);
+      signal(SIGINT, SIG_DFL);
+      signal(SIGPIPE, SIG_IGN);
+      signal(SIGALRM, SIG_DFL);
+      alarm(CLUSTERING_MAX_PEERS * 10 + 2);
+      _exit(pgmoneta_clustering_discover());
+   }
+   else
+   {
+      clustering_discovery = pid;
+   }
+}
+
+static void
 shutdown_clustering(void)
 {
+   if (ev_is_active(&clustering_timer))
+   {
+      ev_timer_stop(main_loop, &clustering_timer);
+   }
    for (int i = 0; i < clustering_fds_length; i++)
    {
       ev_io_stop(main_loop, &io_clustering[i]);
@@ -319,6 +379,10 @@ shutdown_clustering(void)
 static void
 stop_clustering_workers(void)
 {
+   if (clustering_discovery > 0 && waitpid(clustering_discovery, NULL, WNOHANG) == 0)
+   {
+      kill(clustering_discovery, SIGTERM);
+   }
    for (int i = 0; i < CLUSTERING_MAX_PEERS; i++)
    {
       pid_t pid = clustering_workers[i];
@@ -374,6 +438,8 @@ start_clustering(struct main_configuration* config)
       ev_io_init(&io_clustering[i], accept_clustering_cb, clustering_fds[i], EV_READ);
       ev_io_start(main_loop, &io_clustering[i]);
    }
+   ev_timer_init(&clustering_timer, discover_clustering_cb, 1, 0);
+   ev_timer_start(main_loop, &clustering_timer);
    return 0;
 }
 
@@ -2763,11 +2829,12 @@ accept_management_cb(struct ev_loop* loop, struct ev_io* watcher, int revents)
 static void
 sigchld_cb(struct ev_loop* loop __attribute__((unused)), ev_signal* w __attribute__((unused)), int revents __attribute__((unused)))
 {
+   int status;
    pid_t pid;
 
-   while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+   while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
    {
-      clustering_worker_exited(pid);
+      clustering_worker_exited(pid, status);
    }
 }
 
@@ -2783,7 +2850,7 @@ child_cb(struct ev_loop* loop __attribute__((unused)), struct ev_child* w, int r
 
    config = (struct main_configuration*)shmem;
 
-   clustering_worker_exited(pid);
+   clustering_worker_exited(pid, status);
    pgmoneta_job_owner_exited(pid);
 
    for (int i = 0; i < config->common.number_of_servers; i++)

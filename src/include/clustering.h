@@ -93,6 +93,14 @@ pgmoneta_clustering_context(struct main_configuration* config, SSL_CTX** context
 int
 pgmoneta_clustering_serve(SSL_CTX* context, int fd);
 
+/**
+ * Discover server scopes at the configured peers and report ownership conflicts.
+ * Intended to run outside the main event loop.
+ * @return 0 on success, otherwise 1
+ */
+int
+pgmoneta_clustering_discover(void);
+
 #ifdef __cplusplus
 }
 #endif

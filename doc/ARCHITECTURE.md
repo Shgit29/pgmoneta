@@ -121,7 +121,9 @@ The backup distribution listener uses the daemon's configured `host` and the sep
 and checks its DNS Subject Alternative Name against the configured peers before reading
 a request. The listener serves one request per connection and uses a ten-second
 deadline across the TLS handshake and request I/O. At most sixteen workers operate
-concurrently.
+concurrently. One separate worker discovers remote scopes, validates the response
+against its certificate identity, and reports duplicate advertisements. It
+rechecks successful discoveries every 30 seconds and backs off after errors.
 
 The v1 frame begins with four ASCII bytes `PGMC`, a two-byte protocol version, a
 one-byte command, a one-byte message kind, and a four-byte payload size. Integers
