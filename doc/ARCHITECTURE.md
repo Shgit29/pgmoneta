@@ -142,6 +142,7 @@ entry and size limit respectively. Invalid framing closes the connection.
 | 3 | `Server`, `Label`, `Kind`, `Offset` | `Offset`, total `Size`, and `Bytes` in the following data frame |
 | 4 | `Server`, `Label`, `Path`, `Offset` | File bytes with the same fields as command 3, a `Directory` flag, or a backup-relative `Link` target |
 | 5 | `Server`, `Label`, WAL basename as `Path`, `Offset` | WAL bytes with the same fields as command 3 and a `Suffix` plus a `Checksum` on the first chunk |
+| 6 | Empty object | Acknowledges a best-effort change notification |
 
 The backup inventory includes valid backups with a local `backup.sha512` and without
 an incomplete marker. Scans produce an error on repository access failure and
@@ -164,6 +165,10 @@ After a restart the receiver removes its abandoned stages and retries.
 The receiver binds the authenticated node and PostgreSQL's CRC-verified system
 identifier to the scope. Empty directories are recreated from the existing
 CSV manifest. Absent source backups remain in the local repository.
+
+Backup, deletion, retention, and WAL events can wake reconciliation early.
+Notifications carry no backup operations or data. Periodic inventory comparisons
+recover from missed notifications and peer outages.
 
 Publication waits for required completed WAL when the backup records a WAL
 start segment. The receiver preserves the source's stored compression and

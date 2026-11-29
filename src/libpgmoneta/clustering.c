@@ -202,6 +202,7 @@ pgmoneta_clustering_parse_peer(const char* value, struct clustering_peer* peer)
 #define CLUSTER_GET_MANIFEST      3
 #define CLUSTER_GET_ENTRY         4
 #define CLUSTER_GET_WAL           5
+#define CLUSTER_NOTIFY            6
 #define CLUSTER_MAX_WAL_SEGMENTS  1024
 #define CLUSTER_DATA              3
 #define CLUSTER_MAX_REQUEST       1024
@@ -1185,6 +1186,18 @@ done:
    return result != NULL ? result : strdup(error);
 }
 
+void
+pgmoneta_clustering_changed(int server)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+
+   if (config->cluster.port > 0 && config->common.servers[server].cluster_enabled &&
+       config->common.servers[server].cluster_source[0] == '\0')
+   {
+      atomic_store(&config->cluster_notify, true);
+   }
+}
+
 int
 pgmoneta_clustering_serve(SSL_CTX* context, int fd)
 {
@@ -1237,7 +1250,7 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
    {
       payload = "{\"Error\":\"Unsupported clustering protocol version\",\"Code\":2}";
    }
-   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST && header[6] != CLUSTER_GET_ENTRY && header[6] != CLUSTER_GET_WAL)
+   else if (header[6] != CLUSTER_GET_SERVERS && header[6] != CLUSTER_GET_BACKUPS && header[6] != CLUSTER_GET_MANIFEST && header[6] != CLUSTER_GET_ENTRY && header[6] != CLUSTER_GET_WAL && header[6] != CLUSTER_NOTIFY)
    {
       payload = "{\"Error\":\"Unknown clustering command\",\"Code\":3}";
    }
@@ -1257,6 +1270,18 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd)
       request[size] = '\0';
       response = read_backup_entry(config, request, (uint8_t)header[6], &bytes, &length);
       payload = response != NULL ? response : "{\"Error\":\"Could not read clustering backup entry\",\"Code\":7}";
+   }
+   else if (header[6] == CLUSTER_NOTIFY && size == 2 && memcmp(request, "{}", 2) == 0)
+   {
+      for (int i = 0; i < config->common.number_of_servers; i++)
+      {
+         if (strcasecmp(config->common.servers[i].cluster_source, identity) == 0)
+         {
+            atomic_store(&config->cluster_refresh, true);
+            break;
+         }
+      }
+      payload = "{\"Accepted\":true}";
    }
    else if (header[6] == CLUSTER_GET_SERVERS && size == 2 && memcmp(request, "{}", 2) == 0)
    {
@@ -2495,10 +2520,22 @@ pgmoneta_clustering_discover(void)
       }
    }
 
+   bool notify = atomic_exchange(&config->cluster_notify, false);
+   atomic_exchange(&config->cluster_refresh, false);
    for (int i = 0; i < config->cluster.number_of_peers; i++)
    {
       struct clustering_peer* peer = &config->cluster.peers[i];
       size_t discovered;
+      if (notify)
+      {
+         struct json* response = NULL;
+         if (peer_request(context, peer, CLUSTER_NOTIFY, "{}", &response, NULL, NULL))
+         {
+            pgmoneta_log_debug("Cluster notification did not reach %s", peer->identity);
+         }
+         pgmoneta_json_destroy(response);
+      }
+
       if (read_peer_scopes(context, peer, scopes + count, &discovered))
       {
          pgmoneta_log_debug("Could not discover server scopes from cluster peer %s", peer->identity);

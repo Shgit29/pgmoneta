@@ -101,6 +101,13 @@ pgmoneta_clustering_serve(SSL_CTX* context, int fd);
 int
 pgmoneta_clustering_discover(void);
 
+/**
+ * Schedule a best-effort notification after a local source changes.
+ * @param server Configured server index
+ */
+void
+pgmoneta_clustering_changed(int server);
+
 #ifdef __cplusplus
 }
 #endif

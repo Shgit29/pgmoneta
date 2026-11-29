@@ -166,6 +166,7 @@ static SSL_CTX* clustering_context = NULL;
 static pid_t clustering_workers[CLUSTERING_MAX_PEERS];
 static pid_t clustering_discovery = 0;
 static ev_timer clustering_timer;
+static ev_timer clustering_event_timer;
 static int clustering_backoff = 5;
 
 static void
@@ -362,8 +363,24 @@ discover_clustering_cb(struct ev_loop* loop, ev_timer* watcher __attribute__((un
 }
 
 static void
+check_clustering_events(struct ev_loop* loop, ev_timer* watcher __attribute__((unused)), int revents)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+   if (clustering_discovery == 0 &&
+       (atomic_load(&config->cluster_notify) || atomic_load(&config->cluster_refresh)))
+   {
+      ev_timer_stop(loop, &clustering_timer);
+      discover_clustering_cb(loop, &clustering_timer, revents);
+   }
+}
+
+static void
 shutdown_clustering(void)
 {
+   if (ev_is_active(&clustering_event_timer))
+   {
+      ev_timer_stop(main_loop, &clustering_event_timer);
+   }
    if (ev_is_active(&clustering_timer))
    {
       ev_timer_stop(main_loop, &clustering_timer);
@@ -438,6 +455,8 @@ start_clustering(struct main_configuration* config)
       ev_io_init(&io_clustering[i], accept_clustering_cb, clustering_fds[i], EV_READ);
       ev_io_start(main_loop, &io_clustering[i]);
    }
+   ev_timer_init(&clustering_event_timer, check_clustering_events, 2, 2);
+   ev_timer_start(main_loop, &clustering_event_timer);
    ev_timer_init(&clustering_timer, discover_clustering_cb, 1, 0);
    ev_timer_start(main_loop, &clustering_timer);
    return 0;

@@ -532,6 +532,8 @@ struct main_configuration
 
    struct clustering_configuration cluster; /**< Backup distribution settings */
    char cluster_ca_file[MAX_PATH];          /**< CA for authorized cluster peers */
+   atomic_bool cluster_notify;              /**< A local source scope changed */
+   atomic_bool cluster_refresh;             /**< A subscribed peer reported a change */
 
    char base_dir[MAX_PATH]; /**< The base directory */
 

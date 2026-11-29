@@ -370,7 +370,8 @@ or run retention or local backup/delete operations on received backups.
 Every node that advertises a scope must use a unique server name.
 
 When a source is unreachable or drops a backup from its inventory, the receiver
-keeps existing copies. It retries from inventory on later passes. The receiver reports missing required WAL and preserves archived
+keeps existing copies. It retries from inventory on later passes and after authenticated change
+notifications. The receiver reports missing required WAL and preserves archived
 segments in their stored format within a single timeline. Store any required decryption keys through the
 existing key mechanism. Peers do not transmit key material.
 

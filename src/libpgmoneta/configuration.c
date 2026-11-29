@@ -173,6 +173,8 @@ pgmoneta_init_main_configuration(void* shm)
 
    config = (struct main_configuration*)shm;
 
+   atomic_init(&config->cluster_notify, false);
+   atomic_init(&config->cluster_refresh, false);
    config->running = true;
 
    config->compression_type = COMPRESSION_CLIENT_ZSTD;

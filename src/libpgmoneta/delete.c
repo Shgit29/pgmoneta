@@ -130,6 +130,7 @@ pgmoneta_delete(int srv, char* label)
    config->common.servers[srv].repository_pid = 0;
    atomic_store(&config->common.servers[srv].repository, false);
 
+   pgmoneta_clustering_changed(srv);
    pgmoneta_art_destroy(nodes);
 
    pgmoneta_workflow_destroy(workflow);

@@ -406,6 +406,8 @@ job_error:
       goto error;
    }
 
+   pgmoneta_clustering_changed(server);
+
    if (async)
    {
       struct json* outcome = NULL;
@@ -947,6 +949,7 @@ job_error:
       goto error;
    }
 
+   pgmoneta_clustering_changed(srv);
    if (pgmoneta_management_create_response(payload, srv, &response))
    {
       ec = MANAGEMENT_ERROR_ALLOCATION;
