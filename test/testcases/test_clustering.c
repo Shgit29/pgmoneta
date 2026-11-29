@@ -28,6 +28,7 @@
 
 #include <clustering.h>
 #include <mctf.h>
+#include <verify.h>
 
 #include <string.h>
 
@@ -66,6 +67,31 @@ MCTF_TEST(test_clustering_peer_parse)
       MCTF_ASSERT_INT_EQ(pgmoneta_clustering_parse_peer(malformed[i], &peer), 1, done);
       MCTF_ASSERT_INT_EQ(peer.port, 65535, done);
    }
+
+done:
+   MCTF_FINISH();
+}
+
+MCTF_TEST(test_clustering_sha512_manifest_path)
+{
+   char entry[256];
+   char digest[129];
+   char* checksum = NULL;
+   char* path = NULL;
+
+   memset(digest, 'a', sizeof(digest) - 1);
+   digest[sizeof(digest) - 1] = '\0';
+   snprintf(entry, sizeof(entry), "%s *./data/file with spaces\n", digest);
+   MCTF_ASSERT_INT_EQ(pgmoneta_parse_sha512_entry(entry, &checksum, &path), 0, done);
+   MCTF_ASSERT_STR_EQ(checksum, digest, done);
+   MCTF_ASSERT_STR_EQ(path, "data/file with spaces", done);
+
+   snprintf(entry, sizeof(entry), "%s *./data/../file\n", digest);
+   MCTF_ASSERT_INT_EQ(pgmoneta_parse_sha512_entry(entry, &checksum, &path), 1, done);
+   snprintf(entry, sizeof(entry), "%s *./data/file without newline", digest);
+   MCTF_ASSERT_INT_EQ(pgmoneta_parse_sha512_entry(entry, &checksum, &path), 1, done);
+   snprintf(entry, sizeof(entry), "%s *./data//file\n", digest);
+   MCTF_ASSERT_INT_EQ(pgmoneta_parse_sha512_entry(entry, &checksum, &path), 1, done);
 
 done:
    MCTF_FINISH();
